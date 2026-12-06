@@ -1,0 +1,24 @@
+# Binaries & build artifacts
+/bin/
+/mcpgw
+*.exe
+*.test
+*.out
+coverage.*
+
+# Runtime state & local databases
+*.db
+*.db-wal
+*.db-shm
+*.sock
+*.pid
+*.lock
+bench_results.json
+
+# Editor & OS files
+.DS_Store
+.idea/
+.vscode/
+*.swp
+*.swo
+*~

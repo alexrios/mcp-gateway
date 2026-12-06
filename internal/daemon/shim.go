@@ -1,0 +1,278 @@
+package daemon
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+const (
+	// DefaultStartTimeout is the maximum duration ConnectStdio waits for an auto-started daemon socket.
+	DefaultStartTimeout = 10 * time.Second
+	// DefaultDialTimeout is the per-attempt Unix socket dial timeout.
+	DefaultDialTimeout = 2 * time.Second
+)
+
+// ConnectOptions configures the transparent stdio <-> UDS daemon bridge used by `mcpgw connect`.
+type ConnectOptions struct {
+	// SocketPath is the daemon Unix domain socket (defaults to ~/.mcp_gateway/daemon.sock).
+	SocketPath string
+	// ManifestPath is passed via --manifest when auto-starting the background daemon.
+	ManifestPath string
+	// LogPath is where the auto-started background daemon writes stderr diagnostics.
+	LogPath string
+	// AutoStart spawns a detached `mcpgw serve --transport uds` process if the socket is unreachable.
+	AutoStart bool
+	// StartTimeout bounds waiting for an auto-started daemon to start accepting connections.
+	StartTimeout time.Duration
+	// DialTimeout bounds a single UDS dial attempt.
+	DialTimeout time.Duration
+	// ExecutablePath overrides os.Executable() when launching the background daemon (useful for tests).
+	ExecutablePath string
+	// ExtraArgs appends additional CLI flags when launching the background daemon (e.g. --read-only, --watch).
+	ExtraArgs []string
+	// Logger receives diagnostics on stderr (never stdout).
+	Logger *slog.Logger
+}
+
+// ConnectStdio bridges newline-delimited JSON-RPC 2.0 traffic between stdin/stdout and the
+// shared local UDS daemon with zero stdout pollution.
+func ConnectStdio(ctx context.Context, opts ConnectOptions, stdin io.Reader, stdout io.Writer) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if stdin == nil || stdout == nil {
+		return errors.New("shim: stdin and stdout must be non-nil")
+	}
+
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
+	sockPath := strings.TrimSpace(opts.SocketPath)
+	if sockPath == "" {
+		sockPath = DefaultSocketPath
+	}
+	sockPath, err := ExpandPath(sockPath)
+	if err != nil {
+		return fmt.Errorf("shim: expand socket path: %w", err)
+	}
+
+	dialTimeout := opts.DialTimeout
+	if dialTimeout <= 0 {
+		dialTimeout = DefaultDialTimeout
+	}
+	startTimeout := opts.StartTimeout
+	if startTimeout <= 0 {
+		startTimeout = DefaultStartTimeout
+	}
+
+	conn, err := dialUnix(ctx, sockPath, dialTimeout)
+	if err != nil {
+		if !opts.AutoStart {
+			return fmt.Errorf("shim: connect to daemon socket %q: %w", sockPath, err)
+		}
+		conn, err = ensureDaemonAndDial(ctx, sockPath, startTimeout, dialTimeout, opts, logger)
+		if err != nil {
+			return err
+		}
+	}
+	defer conn.Close()
+
+	return bridgeStdio(ctx, conn, stdin, stdout)
+}
+
+func dialUnix(ctx context.Context, sockPath string, timeout time.Duration) (*net.UnixConn, error) {
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var d net.Dialer
+	c, err := d.DialContext(dialCtx, "unix", sockPath)
+	if err != nil {
+		return nil, err
+	}
+	uc, ok := c.(*net.UnixConn)
+	if !ok {
+		_ = c.Close()
+		return nil, fmt.Errorf("shim: unexpected connection type %T", c)
+	}
+	return uc, nil
+}
+
+func ensureDaemonAndDial(
+	ctx context.Context,
+	sockPath string,
+	startTimeout, dialTimeout time.Duration,
+	opts ConnectOptions,
+	logger *slog.Logger,
+) (*net.UnixConn, error) {
+	sockDir := filepath.Dir(sockPath)
+	if err := os.MkdirAll(sockDir, 0o700); err != nil {
+		return nil, fmt.Errorf("shim: create socket dir %q: %w", sockDir, err)
+	}
+
+	// Coordinate concurrent auto-start attempts with an exclusive flock so only one daemon spawns.
+	spawnLockPath := filepath.Join(sockDir, "daemon.spawn.lock")
+	lockFile, err := os.OpenFile(spawnLockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("shim: open spawn lock %q: %w", spawnLockPath, err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		return nil, fmt.Errorf("shim: acquire spawn lock: %w", err)
+	}
+
+	// Re-check now that we hold the lock; another shim may have finished starting the daemon.
+	if conn, dialErr := dialUnix(ctx, sockPath, dialTimeout); dialErr == nil {
+		return conn, nil
+	}
+
+	exe := strings.TrimSpace(opts.ExecutablePath)
+	if exe == "" {
+		exe, err = os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("shim: resolve current executable: %w", err)
+		}
+	}
+
+	logPath := strings.TrimSpace(opts.LogPath)
+	if logPath == "" {
+		logPath = filepath.Join(sockDir, "daemon.log")
+	} else {
+		logPath, err = ExpandPath(logPath)
+		if err != nil {
+			return nil, fmt.Errorf("shim: expand log path: %w", err)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err != nil {
+		return nil, fmt.Errorf("shim: create log dir: %w", err)
+	}
+	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("shim: open daemon log %q: %w", logPath, err)
+	}
+
+	args := []string{"serve", "--transport", "uds", "--socket", sockPath}
+	if mp := strings.TrimSpace(opts.ManifestPath); mp != "" {
+		args = append(args, "--manifest", mp)
+	}
+	args = append(args, opts.ExtraArgs...)
+
+	cmd := exec.Command(exe, args...)
+	cmd.Stdin = nil
+	cmd.Stdout = nil // Never inherit shim stdout (Invariant 5).
+	cmd.Stderr = logFile
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid: true,
+	}
+
+	logger.Info("auto-starting shared mcpgw daemon", "exe", exe, "socket", sockPath, "log", logPath)
+	if err := cmd.Start(); err != nil {
+		_ = logFile.Close()
+		return nil, fmt.Errorf("shim: launch background daemon: %w", err)
+	}
+	_ = logFile.Close()
+	// Release child process handle so it runs detached without becoming a zombie if shim stays alive.
+	go func() { _ = cmd.Wait() }()
+
+	deadline := time.NewTimer(startTimeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(25 * time.Millisecond)
+	defer ticker.Stop()
+
+	var lastErr error
+	for {
+		conn, dialErr := dialUnix(ctx, sockPath, dialTimeout)
+		if dialErr == nil {
+			return conn, nil
+		}
+		lastErr = dialErr
+
+		select {
+		case <-ctx.Done():
+			return nil, fmt.Errorf("shim: cancelled waiting for daemon socket %q: %w", sockPath, ctx.Err())
+		case <-deadline.C:
+			return nil, fmt.Errorf("shim: timed out after %s waiting for daemon socket %q (check %s): %w", startTimeout, sockPath, logPath, lastErr)
+		case <-ticker.C:
+		}
+	}
+}
+
+func bridgeStdio(ctx context.Context, conn *net.UnixConn, stdin io.Reader, stdout io.Writer) error {
+	stopWatch := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopWatch()
+
+	inErrCh := make(chan error, 1)
+	outErrCh := make(chan error, 1)
+
+	// stdin -> unix socket
+	go func() {
+		_, err := io.Copy(conn, stdin)
+		// Half-close write side so the daemon finishes sending any final JSON-RPC responses.
+		_ = conn.CloseWrite()
+		inErrCh <- err
+	}()
+
+	// unix socket -> stdout
+	go func() {
+		_, err := io.Copy(stdout, conn)
+		outErrCh <- err
+	}()
+
+	var outErr, inErr error
+	select {
+	case outErr = <-outErrCh:
+		// Daemon closed our connection; close socket and see if stdin exits promptly.
+		_ = conn.Close()
+		select {
+		case inErr = <-inErrCh:
+		case <-time.After(100 * time.Millisecond):
+		}
+	case inErr = <-inErrCh:
+		// Stdin reached EOF (or errored); wait for daemon to flush remaining responses until EOF.
+		select {
+		case outErr = <-outErrCh:
+		case <-ctx.Done():
+			_ = conn.Close()
+			outErr = <-outErrCh
+		}
+	case <-ctx.Done():
+		_ = conn.Close()
+		outErr = <-outErrCh
+		return ctx.Err()
+	}
+
+	if outErr != nil && !isIgnorableBridgeErr(outErr) {
+		return outErr
+	}
+	if inErr != nil && !isIgnorableBridgeErr(inErr) {
+		return inErr
+	}
+	return nil
+}
+
+func isIgnorableBridgeErr(err error) bool {
+	if err == nil || errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	return false
+}

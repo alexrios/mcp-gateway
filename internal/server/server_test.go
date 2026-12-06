@@ -1,0 +1,119 @@
+package server_test
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"github.com/alexrios/mcp-gateway/internal/manifest"
+	"github.com/alexrios/mcp-gateway/internal/sandbox"
+	"github.com/alexrios/mcp-gateway/internal/server"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+func TestRunSelfTest5Steps(t *testing.T) {
+	rep, err := server.RunSelfTest(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("RunSelfTest failed: %v", err)
+	}
+	if !rep.Passed {
+		t.Fatalf("expected RunSelfTest Passed=true, got %+v", rep)
+	}
+	if rep.ToolCount != 2 {
+		t.Fatalf("expected strictly 2 tools, got %d (%v)", rep.ToolCount, rep.Tools)
+	}
+	if rep.ToolsListTokens < 150 || rep.ToolsListTokens > 550 {
+		t.Fatalf("expected compact O(1) tools/list footprint (~300-450 tokens), got %d tokens (%d bytes)",
+			rep.ToolsListTokens, rep.ToolsListBytes)
+	}
+	if len(rep.Steps) != 5 {
+		t.Fatalf("expected 5 self-test steps, got %d", len(rep.Steps))
+	}
+	if !rep.CacheHitVerified || !rep.SiblingCachePreserved || !rep.BlobsPreserved {
+		t.Fatalf("expected all cache/invalidation/blob assertions true: %+v", rep)
+	}
+	t.Logf("SelfTest passed in %.2fms: %d tools, %d bytes (~%d tokens)",
+		rep.TotalDurationMS, rep.ToolCount, rep.ToolsListBytes, rep.ToolsListTokens)
+}
+
+func TestGatewayServerToolsListO1AndResources(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	m := manifest.DefaultManifest()
+	m.Gateway.BlobsDir = tmp + "/blobs"
+	m.Gateway.TelemetryPath = ":memory:"
+
+	gw, err := sandbox.NewGateway(ctx, m)
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+	defer gw.Close()
+
+	blobRef, err := gw.Blobs().Put("application/json", []byte(`{"status":"verified"}`))
+	if err != nil {
+		t.Fatalf("Blobs.Put: %v", err)
+	}
+
+	gSrv := server.New(gw)
+	mcpSrv, cleanup := gSrv.NewMCPServer(ctx)
+	defer cleanup()
+
+	ct, st := mcp.NewInMemoryTransports()
+	srvErr := make(chan error, 1)
+	go func() { srvErr <- mcpSrv.Run(ctx, st) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "1.0.0"}, nil)
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() {
+		_ = sess.Close()
+		cancel()
+		<-srvErr
+	}()
+
+	// Verify strictly 2 tools and no verbose outputSchema bloat.
+	toolsRes, err := sess.ListTools(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	if len(toolsRes.Tools) != 2 {
+		t.Fatalf("expected 2 tools, got %d", len(toolsRes.Tools))
+	}
+	for _, tool := range toolsRes.Tools {
+		if tool.OutputSchema != nil {
+			t.Fatalf("tool %q unexpectedly advertised OutputSchema (bloats O(1) schema)", tool.Name)
+		}
+	}
+
+	// Verify resources/list and resources/read for both upstream mock resource and blob:// template.
+	resList, err := sess.ListResources(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListResources: %v", err)
+	}
+	if len(resList.Resources) < 4 {
+		t.Fatalf("expected >= 4 mock resources, got %d", len(resList.Resources))
+	}
+
+	readRunbook, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{
+		URI: "skill://sre-playbooks/auth-service/SKILL.md",
+	})
+	if err != nil || len(readRunbook.Contents) == 0 || !strings.Contains(readRunbook.Contents[0].Text, "auth-service") {
+		t.Fatalf("ReadResource runbook failed: err=%v res=%+v", err, readRunbook)
+	}
+
+	readBlob, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{
+		URI: "blob://" + blobRef.Path,
+	})
+	if err != nil || len(readBlob.Contents) == 0 {
+		t.Fatalf("ReadResource blob:// failed: err=%v res=%+v", err, readBlob)
+	}
+	var blobObj map[string]any
+	if err := json.Unmarshal([]byte(readBlob.Contents[0].Text), &blobObj); err != nil || blobObj["status"] != "verified" {
+		t.Fatalf("unexpected blob resource payload: %q", readBlob.Contents[0].Text)
+	}
+}

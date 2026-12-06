@@ -1,0 +1,23 @@
+[tasks.build]
+description = "Build the mcpgw binary into ./bin/mcpgw"
+run = "mkdir -p bin && go build -trimpath -o bin/mcpgw ./cmd/mcpgw"
+
+[tasks.test]
+description = "Run all unit tests"
+run = "go test -count=1 ./..."
+
+[tasks.test-race]
+description = "Run all tests with the Go race detector enabled"
+run = "go test -race -count=1 ./..."
+
+[tasks.bench]
+description = "Run Go benchmarks across all packages"
+run = "go test -run=^$ -bench=. -benchmem ./..."
+
+[tasks.lint]
+description = "Run go vet static checks"
+run = "go vet ./..."
+
+[tasks.install]
+description = "Install mcpgw into GOBIN / GOPATH/bin"
+run = "go install -trimpath ./cmd/mcpgw"
