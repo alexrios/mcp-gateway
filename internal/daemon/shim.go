@@ -38,7 +38,10 @@ type ConnectOptions struct {
 	DialTimeout time.Duration
 	// ExecutablePath overrides os.Executable() when launching the background daemon (useful for tests).
 	ExecutablePath string
-	// ExtraArgs appends additional CLI flags when launching the background daemon (e.g. --read-only, --watch).
+	// ReadOnly connects to the daemon's companion read-only socket (daemon.ro.sock) so every
+	// execute call on this session enforces read-only even when sharing a read-write daemon.
+	ReadOnly bool
+	// ExtraArgs appends additional CLI flags when launching the background daemon (e.g. --watch).
 	ExtraArgs []string
 	// Logger receives diagnostics on stderr (never stdout).
 	Logger *slog.Logger
@@ -59,13 +62,18 @@ func ConnectStdio(ctx context.Context, opts ConnectOptions, stdin io.Reader, std
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
-	sockPath := strings.TrimSpace(opts.SocketPath)
-	if sockPath == "" {
-		sockPath = DefaultSocketPath
+	primarySockPath := strings.TrimSpace(opts.SocketPath)
+	if primarySockPath == "" {
+		primarySockPath = DefaultSocketPath
 	}
-	sockPath, err := ExpandPath(sockPath)
+	primarySockPath, err := ExpandPath(primarySockPath)
 	if err != nil {
 		return fmt.Errorf("shim: expand socket path: %w", err)
+	}
+
+	targetSockPath := primarySockPath
+	if opts.ReadOnly {
+		targetSockPath = ReadOnlySocketPath(primarySockPath)
 	}
 
 	dialTimeout := opts.DialTimeout
@@ -77,12 +85,12 @@ func ConnectStdio(ctx context.Context, opts ConnectOptions, stdin io.Reader, std
 		startTimeout = DefaultStartTimeout
 	}
 
-	conn, err := dialUnix(ctx, sockPath, dialTimeout)
+	conn, err := dialUnix(ctx, targetSockPath, dialTimeout)
 	if err != nil {
 		if !opts.AutoStart {
-			return fmt.Errorf("shim: connect to daemon socket %q: %w", sockPath, err)
+			return fmt.Errorf("shim: connect to daemon socket %q: %w", targetSockPath, err)
 		}
-		conn, err = ensureDaemonAndDial(ctx, sockPath, startTimeout, dialTimeout, opts, logger)
+		conn, err = ensureDaemonAndDial(ctx, primarySockPath, targetSockPath, startTimeout, dialTimeout, opts, logger)
 		if err != nil {
 			return err
 		}
@@ -111,12 +119,13 @@ func dialUnix(ctx context.Context, sockPath string, timeout time.Duration) (*net
 
 func ensureDaemonAndDial(
 	ctx context.Context,
-	sockPath string,
+	primarySockPath string,
+	targetSockPath string,
 	startTimeout, dialTimeout time.Duration,
 	opts ConnectOptions,
 	logger *slog.Logger,
 ) (*net.UnixConn, error) {
-	sockDir := filepath.Dir(sockPath)
+	sockDir := filepath.Dir(primarySockPath)
 	if err := os.MkdirAll(sockDir, 0o700); err != nil {
 		return nil, fmt.Errorf("shim: create socket dir %q: %w", sockDir, err)
 	}
@@ -137,7 +146,7 @@ func ensureDaemonAndDial(
 	}
 
 	// Re-check now that we hold the lock; another shim may have finished starting the daemon.
-	if conn, dialErr := dialUnix(ctx, sockPath, dialTimeout); dialErr == nil {
+	if conn, dialErr := dialUnix(ctx, targetSockPath, dialTimeout); dialErr == nil {
 		return conn, nil
 	}
 
@@ -166,7 +175,7 @@ func ensureDaemonAndDial(
 		return nil, fmt.Errorf("shim: open daemon log %q: %w", logPath, err)
 	}
 
-	args := []string{"serve", "--transport", "uds", "--socket", sockPath}
+	args := []string{"serve", "--transport", "uds", "--socket", primarySockPath}
 	if mp := strings.TrimSpace(opts.ManifestPath); mp != "" {
 		args = append(args, "--manifest", mp)
 	}
@@ -180,7 +189,7 @@ func ensureDaemonAndDial(
 		Setsid: true,
 	}
 
-	logger.Info("auto-starting shared mcpgw daemon", "exe", exe, "socket", sockPath, "log", logPath)
+	logger.Info("auto-starting shared mcpgw daemon", "exe", exe, "socket", primarySockPath, "target_socket", targetSockPath, "log", logPath)
 	if err := cmd.Start(); err != nil {
 		_ = logFile.Close()
 		return nil, fmt.Errorf("shim: launch background daemon: %w", err)
@@ -196,7 +205,7 @@ func ensureDaemonAndDial(
 
 	var lastErr error
 	for {
-		conn, dialErr := dialUnix(ctx, sockPath, dialTimeout)
+		conn, dialErr := dialUnix(ctx, targetSockPath, dialTimeout)
 		if dialErr == nil {
 			return conn, nil
 		}
@@ -204,9 +213,9 @@ func ensureDaemonAndDial(
 
 		select {
 		case <-ctx.Done():
-			return nil, fmt.Errorf("shim: cancelled waiting for daemon socket %q: %w", sockPath, ctx.Err())
+			return nil, fmt.Errorf("shim: cancelled waiting for daemon socket %q: %w", targetSockPath, ctx.Err())
 		case <-deadline.C:
-			return nil, fmt.Errorf("shim: timed out after %s waiting for daemon socket %q (check %s): %w", startTimeout, sockPath, logPath, lastErr)
+			return nil, fmt.Errorf("shim: timed out after %s waiting for daemon socket %q (check %s): %w", startTimeout, targetSockPath, logPath, lastErr)
 		case <-ticker.C:
 		}
 	}

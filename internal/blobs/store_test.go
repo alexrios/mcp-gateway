@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/alexrios/mcp-gateway/internal/policy"
 )
@@ -190,4 +191,90 @@ func TestConcurrentPutAndReadRace(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func TestStorePermissionsAndOldestFirstPruning(t *testing.T) {
+	t.Parallel()
+
+	blobDir := filepath.Join(t.TempDir(), "secure-blobs")
+	// Max per-blob 200B, max total dir 250B.
+	store, err := NewStoreWithLimit(blobDir, 200, 250)
+	if err != nil {
+		t.Fatalf("NewStoreWithLimit: %v", err)
+	}
+
+	// Verify 0700 directory permission.
+	dirInfo, err := os.Stat(store.Dir())
+	if err != nil {
+		t.Fatalf("stat blob dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Errorf("blob dir perm = %04o, want 0700", perm)
+	}
+
+	// Write 3 distinct 100-byte blobs with strictly increasing mtimes so pruning order is deterministic.
+	p1 := bytes.Repeat([]byte("1"), 100)
+	p2 := bytes.Repeat([]byte("2"), 100)
+	p3 := bytes.Repeat([]byte("3"), 100)
+
+	ref1, err := store.Put("text/plain", p1)
+	if err != nil {
+		t.Fatalf("Put 1: %v", err)
+	}
+	// Verify 0600 file permission on written blob.
+	fileInfo, err := os.Stat(filepath.Join(store.Dir(), ref1.Path))
+	if err != nil {
+		t.Fatalf("stat blob 1: %v", err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("blob file perm = %04o, want 0600", perm)
+	}
+
+	baseTime := time.Now().Add(-10 * time.Minute)
+	if err := os.Chtimes(filepath.Join(store.Dir(), ref1.Path), baseTime, baseTime); err != nil {
+		t.Fatalf("chtimes blob 1: %v", err)
+	}
+
+	ref2, err := store.Put("text/plain", p2)
+	if err != nil {
+		t.Fatalf("Put 2: %v", err)
+	}
+	t2 := baseTime.Add(1 * time.Minute)
+	if err := os.Chtimes(filepath.Join(store.Dir(), ref2.Path), t2, t2); err != nil {
+		t.Fatalf("chtimes blob 2: %v", err)
+	}
+
+	// Total is now 200B <= 250B, so both blob 1 and blob 2 exist.
+	if _, _, err := store.Read(ref1.Path); err != nil {
+		t.Fatalf("blob 1 should still exist before exceeding limit: %v", err)
+	}
+
+	// Put 3 pushes total to 300B > 250B -> oldest blob (ref1) must be pruned, ref2 and ref3 kept.
+	ref3, err := store.Put("text/plain", p3)
+	if err != nil {
+		t.Fatalf("Put 3: %v", err)
+	}
+
+	if _, _, err := store.Read(ref1.Path); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected oldest blob 1 to be pruned (ErrNotFound), got %v", err)
+	}
+	if _, _, err := store.Read(ref2.Path); err != nil {
+		t.Fatalf("expected blob 2 to survive pruning, got %v", err)
+	}
+	if got, _, err := store.Read(ref3.Path); err != nil || !bytes.Equal(got, p3) {
+		t.Fatalf("expected newly written blob 3 to survive pruning, err=%v", err)
+	}
+
+	// Edge case: a single blob larger than maxTotalBytes (but <= maxBlobBytes) must NEVER prune itself!
+	tinyCapStore, err := NewStoreWithLimit(filepath.Join(t.TempDir(), "tiny"), 200, 50)
+	if err != nil {
+		t.Fatalf("NewStoreWithLimit tiny: %v", err)
+	}
+	bigRef, err := tinyCapStore.Put("text/plain", bytes.Repeat([]byte("X"), 120))
+	if err != nil {
+		t.Fatalf("Put bigRef: %v", err)
+	}
+	if got, _, err := tinyCapStore.Read(bigRef.Path); err != nil || len(got) != 120 {
+		t.Fatalf("newly written blob must never be pruned by its own Put: err=%v len=%d", err, len(got))
+	}
 }

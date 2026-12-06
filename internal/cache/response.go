@@ -13,6 +13,11 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+const (
+	// DefaultMaxEntries is the default upper bound on cached entries across all servers.
+	DefaultMaxEntries = 1000
+)
+
 // CacheStats reports operational counters and occupancy of ResponseCache.
 type CacheStats struct {
 	Hits          int64 `json:"hits"`
@@ -34,10 +39,23 @@ func WithClock(now func() time.Time) Option {
 	}
 }
 
+// WithMaxEntries bounds the total number of cached entries across all servers.
+// Values <= 0 fall back to DefaultMaxEntries (1000).
+func WithMaxEntries(n int) Option {
+	return func(c *ResponseCache) {
+		if n <= 0 {
+			c.maxEntries = DefaultMaxEntries
+			return
+		}
+		c.maxEntries = n
+	}
+}
+
 type cacheEntry struct {
-	val       any
-	loadedAt  time.Time
-	expiresAt time.Time
+	val         any
+	loadedAt    time.Time
+	expiresAt   time.Time
+	lastUsedSeq atomic.Uint64
 }
 
 type loadResult struct {
@@ -48,13 +66,15 @@ type loadResult struct {
 // ResponseCache is a thread-safe, TTL-bound, singleflight-deduplicated in-memory cache
 // for read-only MCP tool responses keyed by (server, tool, canonicalArgsHash).
 type ResponseCache struct {
-	mu        sync.RWMutex
-	servers   map[string]map[string]*cacheEntry // server -> (tool + "\x00" + argsHash) -> entry
-	serverGen map[string]uint64
-	allGen    uint64
+	mu         sync.RWMutex
+	servers    map[string]map[string]*cacheEntry // server -> (tool + "\x00" + argsHash) -> entry
+	serverGen  map[string]uint64
+	allGen     uint64
+	maxEntries int
 
 	sf singleflight.Group
 
+	accessSeq atomic.Uint64
 	hits      atomic.Int64
 	misses    atomic.Int64
 	evictions atomic.Int64
@@ -65,14 +85,18 @@ type ResponseCache struct {
 // NewResponseCache initializes a new ResponseCache.
 func NewResponseCache(opts ...Option) *ResponseCache {
 	c := &ResponseCache{
-		servers:   make(map[string]map[string]*cacheEntry),
-		serverGen: make(map[string]uint64),
-		now:       time.Now,
+		servers:    make(map[string]map[string]*cacheEntry),
+		serverGen:  make(map[string]uint64),
+		maxEntries: DefaultMaxEntries,
+		now:        time.Now,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
+	}
+	if c.maxEntries <= 0 {
+		c.maxEntries = DefaultMaxEntries
 	}
 	return c
 }
@@ -135,6 +159,7 @@ func (c *ResponseCache) EnsureLoaded(
 	c.mu.RLock()
 	if entries, ok := c.servers[server]; ok {
 		if entry, exists := entries[subKey]; exists && now.Before(entry.expiresAt) {
+			entry.lastUsedSeq.Store(c.accessSeq.Add(1))
 			cp := cloneValue(entry.val)
 			c.mu.RUnlock()
 			c.hits.Add(1)
@@ -149,6 +174,7 @@ func (c *ResponseCache) EnsureLoaded(
 		c.mu.RLock()
 		if entries, ok := c.servers[server]; ok {
 			if existing, exists := entries[subKey]; exists && nowCheck.Before(existing.expiresAt) {
+				existing.lastUsedSeq.Store(c.accessSeq.Add(1))
 				cp := cloneValue(existing.val)
 				c.mu.RUnlock()
 				c.hits.Add(1)
@@ -171,16 +197,7 @@ func (c *ResponseCache) EnsureLoaded(
 
 		c.mu.Lock()
 		if c.serverGen[server] == sGen && c.allGen == aGen {
-			entries, ok := c.servers[server]
-			if !ok {
-				entries = make(map[string]*cacheEntry)
-				c.servers[server] = entries
-			}
-			entries[subKey] = &cacheEntry{
-				val:       stored,
-				loadedAt:  loadedAt,
-				expiresAt: loadedAt.Add(ttl),
-			}
+			c.insertLocked(server, subKey, stored, loadedAt, ttl)
 		}
 		c.mu.Unlock()
 
@@ -198,6 +215,79 @@ func (c *ResponseCache) EnsureLoaded(
 		// Independent copy per caller so coalesced waiters cannot mutate shared values.
 		return cloneValue(lr.val), lr.hit, nil
 	}
+}
+
+// insertLocked sweeps expired entries, enforces maxEntries via LRU/FIFO eviction,
+// and stores the new entry. Caller must hold c.mu.Lock().
+func (c *ResponseCache) insertLocked(server, subKey string, stored any, loadedAt time.Time, ttl time.Duration) {
+	// 1. Sweep expired entries first to reclaim capacity without evicting live entries.
+	var swept int64
+	total := 0
+	for srv, entries := range c.servers {
+		for k, entry := range entries {
+			if !loadedAt.Before(entry.expiresAt) {
+				delete(entries, k)
+				swept++
+			}
+		}
+		if len(entries) == 0 {
+			delete(c.servers, srv)
+		} else {
+			total += len(entries)
+		}
+	}
+	if swept > 0 {
+		c.evictions.Add(swept)
+	}
+
+	// 2. If inserting a new key would exceed maxEntries, evict oldest/LRU entries.
+	replacing := false
+	if existingSrv, ok := c.servers[server]; ok {
+		_, replacing = existingSrv[subKey]
+	}
+	if !replacing {
+		for total >= c.maxEntries && total > 0 {
+			var (
+				victimSrv string
+				victimKey string
+				victimSeq uint64
+				found     bool
+			)
+			for srv, entries := range c.servers {
+				for k, entry := range entries {
+					seq := entry.lastUsedSeq.Load()
+					if !found || seq < victimSeq {
+						found = true
+						victimSrv = srv
+						victimKey = k
+						victimSeq = seq
+					}
+				}
+			}
+			if !found {
+				break
+			}
+			delete(c.servers[victimSrv], victimKey)
+			if len(c.servers[victimSrv]) == 0 {
+				delete(c.servers, victimSrv)
+			}
+			total--
+			c.evictions.Add(1)
+		}
+	}
+
+	entries, ok := c.servers[server]
+	if !ok {
+		entries = make(map[string]*cacheEntry)
+		c.servers[server] = entries
+	}
+	e := &cacheEntry{
+		val:       stored,
+		loadedAt:  loadedAt,
+		expiresAt: loadedAt.Add(ttl),
+	}
+	e.lastUsedSeq.Store(c.accessSeq.Add(1))
+	entries[subKey] = e
 }
 
 // InvalidateServer evicts all cached entries belonging to server while preserving

@@ -22,7 +22,7 @@ lint:
 	go vet ./...
 
 install:
-	go install -trimpath $(CMD)
+	CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" $(CMD)
 
 clean:
 	rm -rf bin

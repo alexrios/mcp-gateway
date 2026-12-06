@@ -117,3 +117,88 @@ func TestGatewayServerToolsListO1AndResources(t *testing.T) {
 		t.Fatalf("unexpected blob resource payload: %q", readBlob.Contents[0].Text)
 	}
 }
+
+func TestMCPServerForceReadOnlyAndErrorRedaction(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	m := manifest.DefaultManifest()
+	m.Gateway.BlobsDir = tmp + "/blobs"
+	m.Gateway.TelemetryPath = ":memory:"
+
+	gw, err := sandbox.NewGateway(ctx, m)
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+	defer gw.Close()
+
+	gSrv := server.New(gw)
+	roSrv, cleanup := gSrv.NewMCPServerWithOptions(ctx, server.ServerOptions{ForceReadOnly: true})
+	defer cleanup()
+
+	ct, st := mcp.NewInMemoryTransports()
+	srvErr := make(chan error, 1)
+	go func() { srvErr <- roSrv.Run(ctx, st) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "ro-client", Version: "1.0.0"}, nil)
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() {
+		_ = sess.Close()
+		cancel()
+		<-srvErr
+	}()
+
+	// Mutation must be rejected on ForceReadOnly session even though Gateway is RW.
+	mutRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      server.ToolExecute,
+		Arguments: map[string]any{"code": `return mcp.slack.post_message({ channel: "#ops", text: "blocked" });`},
+	})
+	if err == nil && (mutRes == nil || !mutRes.IsError) {
+		t.Fatalf("expected read-only rejection for mutation, got res=%+v err=%v", mutRes, err)
+	}
+
+	// Refresh must preserve ForceReadOnly on existing managed servers.
+	gSrv.Refresh(ctx)
+	mutRes2, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      server.ToolExecute,
+		Arguments: map[string]any{"code": `return mcp.slack.post_message({ channel: "#ops", text: "still blocked" });`},
+	})
+	if err == nil && (mutRes2 == nil || !mutRes2.IsError) {
+		t.Fatalf("expected read-only rejection to persist after Refresh, got res=%+v err=%v", mutRes2, err)
+	}
+
+	// Secret in execute error must be redacted before reaching MCP client.
+	const secret = "ghp_0123456789abcdef0123456789abcdef"
+	secRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      server.ToolExecute,
+		Arguments: map[string]any{"code": `throw new Error("boom ` + secret + `");`},
+	})
+	errText := ""
+	if err != nil {
+		errText = err.Error()
+	} else if secRes != nil {
+		for _, c := range secRes.Content {
+			if tc, ok := c.(*mcp.TextContent); ok {
+				errText += tc.Text
+			}
+		}
+	}
+	if strings.Contains(errText, secret) || !strings.Contains(errText, "[REDACTED]") {
+		t.Fatalf("expected redacted MCP tool error, got: %q", errText)
+	}
+
+	// Secret in missing resource URI must be redacted in ResourceNotFoundError.
+	_, resErr := sess.ReadResource(ctx, &mcp.ReadResourceParams{
+		URI: "resource://missing/" + secret,
+	})
+	if resErr == nil {
+		t.Fatalf("expected ReadResource error for missing URI")
+	}
+	if strings.Contains(resErr.Error(), secret) {
+		t.Fatalf("expected missing resource error to redact secret, got: %v", resErr)
+	}
+}

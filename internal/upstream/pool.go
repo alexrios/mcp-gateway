@@ -19,6 +19,11 @@ import (
 	"golang.org/x/sync/singleflight"
 )
 
+const (
+	// maxRPCHistory bounds the in-memory RPC ring buffer so long-lived daemons never leak RAM.
+	maxRPCHistory = 1000
+)
+
 var (
 	// ErrUnknownServer is returned when an RPC targets an upstream server not present in the pool config.
 	ErrUnknownServer = errors.New("upstream: unknown server")
@@ -100,6 +105,20 @@ func WithReaperInterval(d time.Duration) PoolOption {
 	}
 }
 
+// WithRedactor configures an optional secret redactor applied to forwarded upstream child stderr
+// lines and pool diagnostic logs.
+func WithRedactor(r StringRedactor) PoolOption {
+	return func(p *Pool) {
+		if r != nil {
+			p.redactor = r
+		}
+	}
+}
+
+type redactorFunc func(string) string
+
+func (f redactorFunc) RedactString(s string) string { return f(s) }
+
 // ToolSchemaInfo summarizes a live upstream tool's declared JSON Schema input parameters.
 type ToolSchemaInfo struct {
 	Known      bool
@@ -120,12 +139,15 @@ type Pool struct {
 	sfGroup  singleflight.Group
 	schemaSF singleflight.Group
 
-	rpcCount   atomic.Int64
-	historyMu  sync.Mutex
-	rpcHistory []string
+	rpcCount    atomic.Int64
+	historyMu   sync.Mutex
+	rpcHistory  []string
+	historyHead int
+	historyLen  int
 
 	mock             *MockBackend
 	resolver         SecretResolver
+	redactor         StringRedactor
 	logger           *slog.Logger
 	rpcTimeout       time.Duration
 	transportFactory TransportFactory
@@ -192,12 +214,36 @@ func (p *Pool) RPCCount() int64 {
 	return p.rpcCount.Load()
 }
 
-// RPCHistory returns a snapshot copy of recorded RPC call descriptions.
+// SetRedactor atomically updates the secret redactor applied to upstream stderr forwarding and logs.
+func (p *Pool) SetRedactor(r StringRedactor) {
+	p.mu.Lock()
+	p.redactor = r
+	p.mu.Unlock()
+}
+
+func (p *Pool) redactString(s string) string {
+	p.mu.RLock()
+	r := p.redactor
+	p.mu.RUnlock()
+	if r == nil {
+		return s
+	}
+	return r.RedactString(s)
+}
+
+// RPCHistory returns a chronological snapshot copy of up to maxRPCHistory (1000) recent RPC calls.
 func (p *Pool) RPCHistory() []string {
 	p.historyMu.Lock()
 	defer p.historyMu.Unlock()
-	cp := make([]string, len(p.rpcHistory))
-	copy(cp, p.rpcHistory)
+	if p.historyLen == 0 {
+		return nil
+	}
+	cp := make([]string, p.historyLen)
+	first := min(p.historyLen, maxRPCHistory-p.historyHead)
+	copy(cp, p.rpcHistory[p.historyHead:p.historyHead+first])
+	if first < p.historyLen {
+		copy(cp[first:], p.rpcHistory[:p.historyLen-first])
+	}
 	return cp
 }
 
@@ -218,6 +264,13 @@ func (p *Pool) ActiveSessions() []string {
 // CallTool invokes a tool on server (mock or live), establishing a persistent session lazily
 // via singleflight and reconnecting with bounded exponential backoff on session crash.
 func (p *Pool) CallTool(ctx context.Context, server, rawToolName string, args map[string]any) (*mcp.CallToolResult, error) {
+	return p.CallToolWithRetry(ctx, server, rawToolName, args, true)
+}
+
+// CallToolWithRetry invokes a tool on server (mock or live). When retryable is false (e.g. for
+// non-idempotent mutating tools), a crashed session is evicted without retrying the call so
+// mutations can never double-execute.
+func (p *Pool) CallToolWithRetry(ctx context.Context, server, rawToolName string, args map[string]any, retryable bool) (*mcp.CallToolResult, error) {
 	cfg, err := p.serverConfig(server)
 	if err != nil {
 		return nil, err
@@ -235,7 +288,7 @@ func (p *Pool) CallTool(ctx context.Context, server, rawToolName string, args ma
 	liveToolName := stripServerPrefix(server, rawToolName)
 
 	var result *mcp.CallToolResult
-	err = p.withSessionRetry(callCtx, server, cfg, func(sess *Session) error {
+	err = p.withSessionRetry(callCtx, server, cfg, retryable, func(sess *Session) error {
 		var callErr error
 		result, callErr = sess.CallTool(callCtx, liveToolName, args)
 		return callErr
@@ -283,7 +336,7 @@ func (p *Pool) LookupToolSchema(ctx context.Context, server, rawToolName string)
 		defer cancel()
 
 		var tools []*mcp.Tool
-		listErr := p.withSessionRetry(callCtx, server, cfg, func(sess *Session) error {
+		listErr := p.withSessionRetry(callCtx, server, cfg, true, func(sess *Session) error {
 			var err error
 			tools, err = sess.ListTools(callCtx)
 			return err
@@ -376,7 +429,7 @@ func (p *Pool) ListTools(ctx context.Context, server string) ([]*mcp.Tool, error
 	defer cancel()
 
 	var tools []*mcp.Tool
-	err = p.withSessionRetry(callCtx, server, cfg, func(sess *Session) error {
+	err = p.withSessionRetry(callCtx, server, cfg, true, func(sess *Session) error {
 		var listErr error
 		tools, listErr = sess.ListTools(callCtx)
 		return listErr
@@ -400,7 +453,7 @@ func (p *Pool) ListResources(ctx context.Context, server string) ([]*mcp.Resourc
 	defer cancel()
 
 	var resources []*mcp.Resource
-	err = p.withSessionRetry(callCtx, server, cfg, func(sess *Session) error {
+	err = p.withSessionRetry(callCtx, server, cfg, true, func(sess *Session) error {
 		var listErr error
 		resources, listErr = sess.ListResources(callCtx)
 		return listErr
@@ -425,7 +478,7 @@ func (p *Pool) ReadResource(ctx context.Context, server, uri string) ([]byte, st
 
 	var data []byte
 	var mimeType string
-	err = p.withSessionRetry(callCtx, server, cfg, func(sess *Session) error {
+	err = p.withSessionRetry(callCtx, server, cfg, true, func(sess *Session) error {
 		var readErr error
 		data, mimeType, readErr = sess.ReadResource(callCtx, uri)
 		return readErr
@@ -459,7 +512,7 @@ func (p *Pool) ListAllTools(ctx context.Context) (map[string][]*mcp.Tool, error)
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
-			p.logger.Warn("skipping tool catalog for server", "server", name, "err", err)
+			p.logger.Warn("skipping tool catalog for server", "server", name, "err", p.redactString(err.Error()))
 			continue
 		}
 		out[name] = tools
@@ -502,7 +555,7 @@ func (p *Pool) ListAllResources(ctx context.Context) ([]ResourceMeta, error) {
 				return nil, ctx.Err()
 			}
 			// Many live MCP servers only expose tools and do not implement resources/list.
-			p.logger.Debug("skipping live resource catalog for server", "server", name, "err", err)
+			p.logger.Debug("skipping live resource catalog for server", "server", name, "err", p.redactString(err.Error()))
 			continue
 		}
 		for _, r := range resources {
@@ -542,7 +595,7 @@ func (p *Pool) Ping(ctx context.Context, server string) (time.Duration, error) {
 	defer cancel()
 
 	var latency time.Duration
-	err = p.withSessionRetry(callCtx, server, cfg, func(sess *Session) error {
+	err = p.withSessionRetry(callCtx, server, cfg, true, func(sess *Session) error {
 		var pingErr error
 		latency, pingErr = sess.Ping(callCtx)
 		return pingErr
@@ -692,7 +745,7 @@ func (p *Pool) getOrConnect(ctx context.Context, server string) (*Session, error
 			}
 		}
 
-		sess, err := DialSession(ctx, server, cfg, p.resolver, p.logger, customTransport, callbacks)
+		sess, err := DialSession(ctx, server, cfg, p.resolver, p.logger, customTransport, callbacks, redactorFunc(p.redactString))
 		if err != nil {
 			return nil, err
 		}
@@ -730,10 +783,10 @@ func (p *Pool) evictSession(server string, target *Session) {
 	}
 }
 
-func (p *Pool) withSessionRetry(ctx context.Context, server string, cfg manifest.UpstreamServer, fn func(*Session) error) error {
-	maxRestarts := cfg.MaxRestarts
-	if maxRestarts <= 0 {
-		maxRestarts = manifest.DefaultMaxRestarts
+func (p *Pool) withSessionRetry(ctx context.Context, server string, cfg manifest.UpstreamServer, retryable bool, fn func(*Session) error) error {
+	maxRestarts := cfg.EffectiveMaxRestarts()
+	if maxRestarts < 0 {
+		maxRestarts = 0
 	}
 
 	var lastErr error
@@ -746,7 +799,7 @@ func (p *Pool) withSessionRetry(ctx context.Context, server string, cfg manifest
 		sess, err := p.getOrConnect(ctx, server)
 		if err != nil {
 			lastErr = err
-			if attempt == maxRestarts || ctx.Err() != nil || errors.Is(err, ErrPoolClosed) || errors.Is(err, ErrUnknownServer) {
+			if !retryable || attempt == maxRestarts || ctx.Err() != nil || errors.Is(err, ErrPoolClosed) || errors.Is(err, ErrUnknownServer) {
 				return err
 			}
 			if !sleepContext(ctx, backoff) {
@@ -762,8 +815,14 @@ func (p *Pool) withSessionRetry(ctx context.Context, server string, cfg manifest
 		}
 		lastErr = err
 
-		// Only reconnect & retry when the session itself died/dropped, not for normal MCP application errors.
-		if sess.Alive() || ctx.Err() != nil || attempt == maxRestarts {
+		alive := sess.Alive()
+		if !alive {
+			p.evictSession(server, sess)
+		}
+
+		// Only reconnect & retry when the operation is retryable AND the session itself died/dropped,
+		// never for normal MCP application errors or non-idempotent mutating calls.
+		if !retryable || alive || ctx.Err() != nil || attempt == maxRestarts {
 			return err
 		}
 
@@ -771,9 +830,8 @@ func (p *Pool) withSessionRetry(ctx context.Context, server string, cfg manifest
 			"server", server,
 			"attempt", attempt+1,
 			"max_restarts", maxRestarts,
-			"err", err,
+			"err", p.redactString(err.Error()),
 		)
-		p.evictSession(server, sess)
 		if !sleepContext(ctx, backoff) {
 			return ctx.Err()
 		}
@@ -839,7 +897,16 @@ func (p *Pool) withDefaultTimeout(ctx context.Context) (context.Context, context
 func (p *Pool) recordRPC(entry string) {
 	p.rpcCount.Add(1)
 	p.historyMu.Lock()
-	p.rpcHistory = append(p.rpcHistory, entry)
+	if p.rpcHistory == nil {
+		p.rpcHistory = make([]string, maxRPCHistory)
+	}
+	idx := (p.historyHead + p.historyLen) % maxRPCHistory
+	p.rpcHistory[idx] = entry
+	if p.historyLen < maxRPCHistory {
+		p.historyLen++
+	} else {
+		p.historyHead = (p.historyHead + 1) % maxRPCHistory
+	}
 	p.historyMu.Unlock()
 }
 
@@ -885,8 +952,15 @@ func cloneUpstreamConfig(src manifest.UpstreamServer) manifest.UpstreamServer {
 		}
 		cp.Auth = &authCp
 	}
+	if src.MaxRestarts != nil {
+		mr := *src.MaxRestarts
+		cp.MaxRestarts = &mr
+	}
 	if src.ReadOnlyTools != nil {
 		cp.ReadOnlyTools = append([]string(nil), src.ReadOnlyTools...)
+	}
+	if src.MutatingTools != nil {
+		cp.MutatingTools = append([]string(nil), src.MutatingTools...)
 	}
 	if src.DenyTools != nil {
 		cp.DenyTools = append([]string(nil), src.DenyTools...)

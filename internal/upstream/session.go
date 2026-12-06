@@ -29,6 +29,12 @@ type SecretResolver interface {
 	ResolveEnv(ctx context.Context, baseEnv []string, overrides map[string]string) ([]string, error)
 }
 
+// StringRedactor scrubs sensitive secrets from forwarded upstream stderr lines and diagnostics
+// without importing internal/policy.
+type StringRedactor interface {
+	RedactString(string) string
+}
+
 // SessionCallbacks receives server-initiated MCP notifications on a persistent upstream session.
 type SessionCallbacks struct {
 	OnToolListChanged     func(server string)
@@ -60,6 +66,7 @@ type Session struct {
 
 // DialSession establishes a persistent MCP upstream session over stdio, Streamable HTTP,
 // SSE, or a custom Transport (such as mcp.NewInMemoryTransports() in hermetic tests).
+// When redactor is non-nil, every forwarded upstream child stderr line is redacted before slog logging.
 func DialSession(
 	ctx context.Context,
 	serverName string,
@@ -68,6 +75,7 @@ func DialSession(
 	logger *slog.Logger,
 	customTransport mcp.Transport,
 	callbacks SessionCallbacks,
+	redactor StringRedactor,
 ) (*Session, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -97,7 +105,7 @@ func DialSession(
 	} else {
 		switch strings.ToLower(strings.TrimSpace(cfg.Transport)) {
 		case "", "stdio":
-			transport, stderrWriter, stderrDone, err = buildStdioTransport(connectCtx, serverName, cfg, resolver, logger)
+			transport, stderrWriter, stderrDone, err = buildStdioTransport(connectCtx, serverName, cfg, resolver, logger, redactor)
 		case "http":
 			var httpClient *http.Client
 			httpClient, err = buildHTTPClient(connectCtx, cfg, resolver)
@@ -364,6 +372,7 @@ func buildStdioTransport(
 	cfg manifest.UpstreamServer,
 	resolver SecretResolver,
 	logger *slog.Logger,
+	redactor StringRedactor,
 ) (mcp.Transport, *io.PipeWriter, chan struct{}, error) {
 	bin, args := cfg.FullCommand()
 	if bin == "" {
@@ -392,6 +401,9 @@ func buildStdioTransport(
 			line := scanner.Text()
 			if strings.TrimSpace(line) == "" {
 				continue
+			}
+			if redactor != nil {
+				line = redactor.RedactString(line)
 			}
 			logger.Info(prefix+" "+line, "upstream", serverName)
 		}

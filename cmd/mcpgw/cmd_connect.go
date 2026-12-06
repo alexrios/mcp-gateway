@@ -18,16 +18,13 @@ type ConnectCmd struct {
 	Log          string        `help:"Log file for auto-started daemon stderr (defaults to ~/.mcp_gateway/daemon.log)."`
 	StartTimeout time.Duration `default:"10s" help:"Maximum time to wait for auto-started daemon to accept connections."`
 	Watch        bool          `help:"Enable --watch on auto-started background daemon."`
-	ReadOnly     bool          `help:"Enable --read-only on auto-started background daemon."`
+	ReadOnly     bool          `help:"Enforce read-only mode for this session via the daemon's read-only socket."`
 }
 
 func (c *ConnectCmd) Run(app *AppContext) error {
 	var extraArgs []string
 	if c.Watch {
 		extraArgs = append(extraArgs, "--watch")
-	}
-	if c.ReadOnly {
-		extraArgs = append(extraArgs, "--read-only")
 	}
 
 	manifestPath := strings.TrimSpace(c.Manifest)
@@ -43,6 +40,7 @@ func (c *ConnectCmd) Run(app *AppContext) error {
 		LogPath:      c.Log,
 		AutoStart:    !c.NoAutoStart,
 		StartTimeout: c.StartTimeout,
+		ReadOnly:     c.ReadOnly,
 		ExtraArgs:    extraArgs,
 		Logger:       app.Logger,
 	}, os.Stdin, os.Stdout)

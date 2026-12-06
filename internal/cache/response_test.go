@@ -288,3 +288,99 @@ func TestResponseCacheErrorAndInFlightInvalidation(t *testing.T) {
 		t.Fatalf("in-flight fetch invalidated mid-call must not poison cache, got entries=%d", rc.Stats().Entries)
 	}
 }
+
+func TestResponseCacheMaxEntriesCapAndExpiredSweep(t *testing.T) {
+	t.Parallel()
+
+	// <= 0 falls back to DefaultMaxEntries (1000).
+	defaultRC := NewResponseCache(WithMaxEntries(0))
+	if defaultRC.maxEntries != DefaultMaxEntries {
+		t.Fatalf("WithMaxEntries(0) maxEntries = %d, want %d", defaultRC.maxEntries, DefaultMaxEntries)
+	}
+	negRC := NewResponseCache(WithMaxEntries(-42))
+	if negRC.maxEntries != DefaultMaxEntries {
+		t.Fatalf("WithMaxEntries(-42) maxEntries = %d, want %d", negRC.maxEntries, DefaultMaxEntries)
+	}
+
+	var mu sync.Mutex
+	curTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		curTime = curTime.Add(d)
+		mu.Unlock()
+	}
+
+	rc := NewResponseCache(WithClock(clock), WithMaxEntries(3))
+	ctx := context.Background()
+
+	h1, _ := CanonicalArgsKey(map[string]any{"k": 1})
+	h2, _ := CanonicalArgsKey(map[string]any{"k": 2})
+	h3, _ := CanonicalArgsKey(map[string]any{"k": 3})
+	h4, _ := CanonicalArgsKey(map[string]any{"k": 4})
+	h5, _ := CanonicalArgsKey(map[string]any{"k": 5})
+
+	var fetches atomic.Int64
+	fetch := func(label string) func(context.Context) (any, error) {
+		return func(context.Context) (any, error) {
+			fetches.Add(1)
+			return label, nil
+		}
+	}
+
+	// Fill cache to capacity (3 entries across 2 servers).
+	_, _, _ = rc.EnsureLoaded(ctx, "s1", "t", h1, 10*time.Second, fetch("v1"))
+	advance(time.Second)
+	_, _, _ = rc.EnsureLoaded(ctx, "s1", "t", h2, 10*time.Second, fetch("v2"))
+	advance(time.Second)
+	_, _, _ = rc.EnsureLoaded(ctx, "s2", "t", h3, 10*time.Second, fetch("v3"))
+
+	if st := rc.Stats(); st.Entries != 3 || st.ActiveServers != 2 {
+		t.Fatalf("expected 3 entries across 2 servers, got %+v", st)
+	}
+
+	// Touch h1 (LRU promotion), so h2 becomes oldest/least-recently-used.
+	_, hit1, _ := rc.EnsureLoaded(ctx, "s1", "t", h1, 10*time.Second, fetch("v1"))
+	if !hit1 {
+		t.Fatalf("expected cache hit for h1")
+	}
+
+	// Insert h4 -> must evict h2 and strictly maintain maxEntries=3.
+	_, hit4, _ := rc.EnsureLoaded(ctx, "s2", "t", h4, 30*time.Second, fetch("v4"))
+	if hit4 {
+		t.Fatalf("expected miss for new key h4")
+	}
+	if st := rc.Stats(); st.Entries != 3 || st.Evictions != 1 {
+		t.Fatalf("expected entries=3 evictions=1 after cap eviction, got %+v", st)
+	}
+
+	// Verify h1, h3, h4 are still cached while h2 was evicted.
+	if _, hit, _ := rc.EnsureLoaded(ctx, "s1", "t", h1, 10*time.Second, fetch("v1")); !hit {
+		t.Fatalf("expected h1 to stay cached")
+	}
+	if _, hit, _ := rc.EnsureLoaded(ctx, "s2", "t", h3, 10*time.Second, fetch("v3")); !hit {
+		t.Fatalf("expected h3 to stay cached")
+	}
+	if _, hit, _ := rc.EnsureLoaded(ctx, "s2", "t", h4, 30*time.Second, fetch("v4")); !hit {
+		t.Fatalf("expected h4 to stay cached")
+	}
+
+	// Advance clock past h1/h3 TTL (10s) while h4 (30s) remains fresh, then insert h5.
+	// Insert must sweep expired h1 & h3 first and clean up empty server s1, without evicting fresh h4!
+	advance(15 * time.Second)
+	_, hit5, _ := rc.EnsureLoaded(ctx, "s3", "t", h5, 30*time.Second, fetch("v5"))
+	if hit5 {
+		t.Fatalf("expected miss for h5")
+	}
+	st := rc.Stats()
+	if st.Entries != 2 || st.ActiveServers != 2 {
+		t.Fatalf("expected expired entries swept leaving 2 entries (h4, h5) across 2 servers (s2, s3), got %+v", st)
+	}
+	if _, hit, _ := rc.EnsureLoaded(ctx, "s2", "t", h4, 30*time.Second, fetch("v4")); !hit {
+		t.Fatalf("expected fresh h4 to survive expired-entry sweep")
+	}
+}

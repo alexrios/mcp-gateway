@@ -60,8 +60,16 @@ func WithServerInfo(name, version string) Option {
 	}
 }
 
+// ServerOptions customizes an individual *mcp.Server session created from GatewayServer.
+type ServerOptions struct {
+	// ForceReadOnly enforces read-only mode on every execute call for this MCP server session
+	// without affecting sibling sessions sharing the same Gateway.
+	ForceReadOnly bool
+}
+
 type managedServer struct {
 	srv          *mcp.Server
+	opts         ServerOptions
 	mu           sync.Mutex
 	resourceURIs map[string]struct{}
 }
@@ -106,6 +114,12 @@ func (g *GatewayServer) Gateway() *sandbox.Gateway { return g.gateway }
 // NewMCPServer constructs a fresh *mcp.Server sharing g's Gateway, upstream pool,
 // BM25 index, response cache, and SHA-256 blob store.
 func (g *GatewayServer) NewMCPServer(ctx context.Context) (*mcp.Server, func()) {
+	return g.NewMCPServerWithOptions(ctx, ServerOptions{})
+}
+
+// NewMCPServerWithOptions constructs a fresh *mcp.Server with per-session options
+// (such as ForceReadOnly for companion read-only UDS sockets) sharing g's core state.
+func (g *GatewayServer) NewMCPServerWithOptions(ctx context.Context, opts ServerOptions) (*mcp.Server, func()) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -130,13 +144,14 @@ func (g *GatewayServer) NewMCPServer(ctx context.Context) (*mcp.Server, func()) 
 
 	ms := &managedServer{
 		srv:          srv,
+		opts:         opts,
 		resourceURIs: make(map[string]struct{}),
 	}
 
-	g.registerTools(srv)
+	g.registerTools(srv, opts)
 	g.registerResourceTemplate(srv)
 	if err := g.syncManagedResources(ctx, ms); err != nil {
-		g.logger.Warn("initial resource catalog sync failed", "err", err)
+		g.logger.Warn("initial resource catalog sync failed", "err", g.redactString(err.Error()))
 	}
 
 	// Keep resources/list synchronized with lazily indexed resources or manifest reloads.
@@ -144,7 +159,7 @@ func (g *GatewayServer) NewMCPServer(ctx context.Context) (*mcp.Server, func()) 
 		return func(reqCtx context.Context, method string, req mcp.Request) (mcp.Result, error) {
 			if method == "resources/list" {
 				if err := g.syncManagedResources(reqCtx, ms); err != nil {
-					g.logger.Warn("refresh resources before resources/list failed", "err", err)
+					g.logger.Warn("refresh resources before resources/list failed", "err", g.redactString(err.Error()))
 				}
 			}
 			return next(reqCtx, method, req)
@@ -170,7 +185,12 @@ func (g *GatewayServer) ServeStdio(ctx context.Context) error {
 
 // ServeTransport runs a dedicated *mcp.Server session over t sharing g's core state.
 func (g *GatewayServer) ServeTransport(ctx context.Context, t mcp.Transport) error {
-	srv, cleanup := g.NewMCPServer(ctx)
+	return g.ServeTransportWithOptions(ctx, t, ServerOptions{})
+}
+
+// ServeTransportWithOptions runs a dedicated *mcp.Server session with per-session options over t.
+func (g *GatewayServer) ServeTransportWithOptions(ctx context.Context, t mcp.Transport, opts ServerOptions) error {
+	srv, cleanup := g.NewMCPServerWithOptions(ctx, opts)
 	defer cleanup()
 	return srv.Run(ctx, t)
 }
@@ -189,14 +209,33 @@ func (g *GatewayServer) Refresh(ctx context.Context) {
 	g.mu.Unlock()
 
 	for _, ms := range snapshot {
-		g.registerTools(ms.srv)
+		g.registerTools(ms.srv, ms.opts)
 		if err := g.syncManagedResources(ctx, ms); err != nil {
-			g.logger.Warn("refresh managed server resources failed", "err", err)
+			g.logger.Warn("refresh managed server resources failed", "err", g.redactString(err.Error()))
 		}
 	}
 }
 
-func (g *GatewayServer) registerTools(srv *mcp.Server) {
+func (g *GatewayServer) redactString(s string) string {
+	if g.gateway == nil {
+		return s
+	}
+	return g.gateway.RedactString(s)
+}
+
+func (g *GatewayServer) redactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	orig := err.Error()
+	redacted := g.redactString(orig)
+	if redacted == orig {
+		return err
+	}
+	return errors.New(redacted)
+}
+
+func (g *GatewayServer) registerTools(srv *mcp.Server, opts ServerOptions) {
 	searchDesc := g.gateway.SearchToolsDescription()
 	execDesc := g.gateway.ExecuteDescription()
 
@@ -220,7 +259,9 @@ func (g *GatewayServer) registerTools(srv *mcp.Server) {
 			ReadOnlyHint:    false,
 			DestructiveHint: &destructiveTrue,
 		},
-	}, g.handleExecute)
+	}, func(ctx context.Context, req *mcp.CallToolRequest, in sandbox.ExecuteRequest) (*mcp.CallToolResult, any, error) {
+		return g.handleExecute(ctx, req, in, opts.ForceReadOnly)
+	})
 }
 
 func (g *GatewayServer) handleSearchTools(
@@ -234,12 +275,12 @@ func (g *GatewayServer) handleSearchTools(
 
 	res, err := g.gateway.SearchTools(ctx, in)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, g.redactError(err)
 	}
 
 	raw, marshalErr := json.Marshal(res)
 	if marshalErr != nil {
-		return nil, nil, fmt.Errorf("marshal search_tools result: %w", marshalErr)
+		return nil, nil, g.redactError(fmt.Errorf("marshal search_tools result: %w", marshalErr))
 	}
 
 	return &mcp.CallToolResult{
@@ -253,19 +294,20 @@ func (g *GatewayServer) handleExecute(
 	ctx context.Context,
 	_ *mcp.CallToolRequest,
 	in sandbox.ExecuteRequest,
+	forceReadOnly bool,
 ) (*mcp.CallToolResult, any, error) {
 	if g.gateway == nil {
 		return nil, nil, errors.New("server: nil gateway")
 	}
 
-	res, err := g.gateway.Execute(ctx, in)
+	res, err := g.gateway.ExecuteWithReadOnly(ctx, in, forceReadOnly)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, g.redactError(err)
 	}
 
 	raw, marshalErr := json.Marshal(res)
 	if marshalErr != nil {
-		return nil, nil, fmt.Errorf("marshal execute result: %w", marshalErr)
+		return nil, nil, g.redactError(fmt.Errorf("marshal execute result: %w", marshalErr))
 	}
 
 	return &mcp.CallToolResult{
@@ -302,9 +344,9 @@ func (g *GatewayServer) handleReadResource(
 	data, mimeType, err := g.gateway.ReadResource(ctx, uri)
 	if err != nil {
 		if errors.Is(err, upstream.ErrUnknownResource) || errors.Is(err, blobs.ErrNotFound) {
-			return nil, mcp.ResourceNotFoundError(uri)
+			return nil, mcp.ResourceNotFoundError(g.redactString(uri))
 		}
-		return nil, err
+		return nil, g.redactError(err)
 	}
 
 	rc := &mcp.ResourceContents{

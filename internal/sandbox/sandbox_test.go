@@ -649,3 +649,211 @@ func TestExecuteAsyncAwaitPromiseAllAndRejection(t *testing.T) {
 		t.Fatalf("expected unresolved pending promise error, got: %v", err)
 	}
 }
+
+func TestExecuteRedactsClientFacingErrors(t *testing.T) {
+	gw := newTestGateway(t)
+	ctx := context.Background()
+	const secret = "ghp_0123456789abcdef0123456789abcdef"
+
+	// 1. Upstream tool error leaking a secret must be redacted.
+	gw.Pool().Mock().SetToolError("github__list_issues", errors.New("upstream auth failed: token="+secret))
+	_, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `return mcp.github.list_issues({});`,
+	})
+	gw.Pool().Mock().SetToolError("github__list_issues", nil)
+	if err == nil {
+		t.Fatalf("expected error from failing upstream tool")
+	}
+	if strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("expected redacted Execute upstream error, got: %v", err)
+	}
+
+	// 2. Thrown JS error containing a secret must be redacted.
+	_, err = gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: fmt.Sprintf(`throw new Error("leaked %s");`, secret),
+	})
+	if err == nil {
+		t.Fatalf("expected error from JS throw")
+	}
+	if strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("expected redacted Execute JS error, got: %v", err)
+	}
+
+	// 3. SearchTools error (e.g. unknown server name embedding secret) must be redacted.
+	_, err = gw.SearchTools(ctx, sandbox.SearchToolsRequest{
+		Query:  "issues",
+		Server: "srv-" + secret,
+	})
+	if err == nil {
+		t.Fatalf("expected unknown server error")
+	}
+	if strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("expected redacted SearchTools error, got: %v", err)
+	}
+	if !errors.Is(err, upstream.ErrUnknownServer) {
+		t.Fatalf("expected redacted error to preserve errors.Is(ErrUnknownServer), got: %v", err)
+	}
+
+	// 4. ReadResource error containing a secret must be redacted and preserve ErrUnknownResource.
+	_, _, err = gw.ReadResource(ctx, "resource://missing/"+secret)
+	if err == nil {
+		t.Fatalf("expected ReadResource error")
+	}
+	if strings.Contains(err.Error(), secret) || !strings.Contains(err.Error(), "[REDACTED]") {
+		t.Fatalf("expected redacted ReadResource error, got: %v", err)
+	}
+	if !errors.Is(err, upstream.ErrUnknownResource) {
+		t.Fatalf("expected redacted ReadResource error to preserve errors.Is(ErrUnknownResource), got: %v", err)
+	}
+}
+
+func TestExecuteCallStackGuardCatchesInfiniteRecursion(t *testing.T) {
+	gw := newTestGateway(t)
+	_, err := gw.Execute(context.Background(), sandbox.ExecuteRequest{
+		Code: `function recurse(n) { return recurse(n + 1); } return recurse(0);`,
+	})
+	if err == nil {
+		t.Fatalf("expected stack overflow error for infinite recursion")
+	}
+	lower := strings.ToLower(err.Error())
+	if !strings.Contains(lower, "stack") && !strings.Contains(lower, "overflow") && !strings.Contains(lower, "recursion") {
+		t.Fatalf("expected call stack overflow error, got: %v", err)
+	}
+}
+
+func TestExecuteMutatingToolsOverride(t *testing.T) {
+	tmp := t.TempDir()
+	m := manifest.DefaultManifest()
+	m.Gateway.BlobsDir = filepath.Join(tmp, "blobs")
+	m.Gateway.TelemetryPath = ":memory:"
+	// Override github.list_issues (which has ReadOnlyHint=true) as mutating via MutatingTools!
+	m.UpstreamServers["github"].ReadOnlyTools = []string{"list_issues"}
+	m.UpstreamServers["github"].MutatingTools = []string{"list_issues"}
+
+	gw, err := sandbox.NewGateway(context.Background(), m)
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+	defer gw.Close()
+
+	// Under per-call read-only enforcement, github.list_issues MUST now be blocked!
+	_, err = gw.ExecuteWithReadOnly(context.Background(), sandbox.ExecuteRequest{
+		Code: `return mcp.github.list_issues({ repo: "core" });`,
+	}, true)
+	if !errors.Is(err, policy.ErrReadOnlyMode) {
+		t.Fatalf("expected policy.ErrReadOnlyMode for MutatingTools-overridden tool, got: %v", err)
+	}
+
+	// Under dry_run=true, github.list_issues MUST be intercepted without calling upstream!
+	dryRes, err := gw.Execute(context.Background(), sandbox.ExecuteRequest{
+		DryRun: true,
+		Code:   `return mcp.github.list_issues({ repo: "core" });`,
+	})
+	if err != nil {
+		t.Fatalf("dry_run execute failed: %v", err)
+	}
+	if len(dryRes.DryRunCalls) != 1 || dryRes.DryRunCalls[0].Tool != "list_issues" || dryRes.UpstreamRPCs != 0 {
+		t.Fatalf("expected MutatingTools override to intercept dry_run with 0 RPCs, got %+v", dryRes)
+	}
+}
+
+func TestSearchToolsOfflineServerCooldown(t *testing.T) {
+	tmp := t.TempDir()
+	m := manifest.DefaultManifest()
+	m.Gateway.BlobsDir = filepath.Join(tmp, "blobs")
+	m.Gateway.TelemetryPath = ":memory:"
+	zero := 0
+	m.UpstreamServers["offline_srv"] = &manifest.UpstreamServer{
+		Transport:   "stdio",
+		Mode:        "live",
+		Command:     manifest.CommandList{"offline-cmd"},
+		MaxRestarts: &zero,
+	}
+
+	var dials atomic.Int32
+	gw, err := sandbox.NewGateway(context.Background(), m,
+		sandbox.WithOfflineCooldown(5*time.Second),
+		sandbox.WithPoolOptions(upstream.WithTransportFactory(func(ctx context.Context, server string, cfg manifest.UpstreamServer) (mcp.Transport, error) {
+			dials.Add(1)
+			return nil, errors.New("connection refused")
+		})),
+	)
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+	defer gw.Close()
+
+	// 1st unfiltered SearchTools: dials offline_srv once and records cooldown.
+	res1, err := gw.SearchTools(context.Background(), sandbox.SearchToolsRequest{Query: "github"})
+	if err != nil {
+		t.Fatalf("1st SearchTools failed: %v", err)
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("expected 1 dial on 1st SearchTools, got %d", dials.Load())
+	}
+	if len(res1.Warnings) == 0 || !strings.Contains(res1.Warnings[0], "offline_srv") {
+		t.Fatalf("expected warning for offline_srv, got %v", res1.Warnings)
+	}
+
+	// 2nd unfiltered SearchTools within cooldown: MUST do 0 dials and still report concise cached warning!
+	res2, err := gw.SearchTools(context.Background(), sandbox.SearchToolsRequest{Query: "github"})
+	if err != nil {
+		t.Fatalf("2nd SearchTools failed: %v", err)
+	}
+	if dials.Load() != 1 {
+		t.Fatalf("expected 0 new dials during offline cooldown (total=1), got %d", dials.Load())
+	}
+	if len(res2.Warnings) == 0 || !strings.Contains(res2.Warnings[0], "offline_srv") {
+		t.Fatalf("expected cached offline warning on 2nd SearchTools, got %v", res2.Warnings)
+	}
+
+	// Explicit server filter clears cooldown and re-dials.
+	_, err = gw.SearchTools(context.Background(), sandbox.SearchToolsRequest{Query: "*", Server: "offline_srv"})
+	if err != nil {
+		t.Fatalf("explicit SearchTools failed: %v", err)
+	}
+	if dials.Load() != 2 {
+		t.Fatalf("expected explicit server SearchTools to clear cooldown and re-dial (total=2), got %d", dials.Load())
+	}
+
+	// ReloadManifest clears cooldown so next unfiltered SearchTools re-dials.
+	if err := gw.ReloadManifest(context.Background(), m); err != nil {
+		t.Fatalf("ReloadManifest failed: %v", err)
+	}
+	_, err = gw.SearchTools(context.Background(), sandbox.SearchToolsRequest{Query: "github"})
+	if err != nil {
+		t.Fatalf("post-reload SearchTools failed: %v", err)
+	}
+	if dials.Load() != 3 {
+		t.Fatalf("expected ReloadManifest to clear cooldown and re-dial (total=3), got %d", dials.Load())
+	}
+}
+
+func TestExecutePerCallReadOnlyEnforcement(t *testing.T) {
+	gw := newTestGateway(t) // Read-write gateway.
+	ctx := context.Background()
+
+	// Per-call ForceReadOnly=true blocks mutation without affecting gateway global state.
+	_, err := gw.ExecuteWithReadOnly(ctx, sandbox.ExecuteRequest{
+		Code: `return mcp.slack.post_message({ channel: "#ops", text: "blocked" });`,
+	}, true)
+	if !errors.Is(err, policy.ErrReadOnlyMode) {
+		t.Fatalf("expected policy.ErrReadOnlyMode with ForceReadOnly=true, got: %v", err)
+	}
+
+	// Per-call ForceReadOnly=true still permits read-only tools.
+	roRes, err := gw.ExecuteWithReadOnly(ctx, sandbox.ExecuteRequest{
+		Code: `return mcp.github.list_issues({ repo: "core" }).length;`,
+	}, true)
+	if err != nil || fmt.Sprint(roRes.Result) != "2" {
+		t.Fatalf("expected read-only call to succeed under ForceReadOnly=true, got res=%+v err=%v", roRes, err)
+	}
+
+	// Sibling read-write request on the same gateway still succeeds!
+	rwRes, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `return mcp.slack.post_message({ channel: "#ops", text: "allowed" });`,
+	})
+	if err != nil || rwRes == nil {
+		t.Fatalf("expected sibling RW mutation to succeed, got res=%+v err=%v", rwRes, err)
+	}
+}

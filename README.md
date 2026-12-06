@@ -1,74 +1,174 @@
 # mcpgw — Code-Mode MCP Gateway (`v5.0.0`)
 
-`mcpgw` is a single static Go binary (`CGO_ENABLED=0`) that collapses any number of upstream Model Context Protocol (MCP) servers behind an **O(1) 2-tool Code-Mode interface** (`search_tools` + `execute`), eliminating tool-schema prompt bloat, cold-start stalls, and oversized payload pollution in LLM context windows.
+`mcpgw` is a standalone Go binary (`v5.0.0`; manifest schema `v5.0`) that sits between [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) clients (Claude Code, Codex CLI, Cursor) and any number of upstream MCP servers. It replaces `O(N)` upstream tool schemas with an **O(1) 2-tool Code-Mode interface** (`search_tools` and `execute`): instead of loading every upstream tool definition into every LLM prompt, clients discover tools on demand and run short JavaScript programs that call, chain, and filter upstream tools inside a sandboxed VM.
 
----
+## Architecture
 
-## First-Principles Architecture
+Traditional ("Classic") MCP clients eagerly start every configured server at launch and inject every tool's full JSON Schema into every LLM turn (`O(N)` schemas × `T` turns). `mcpgw` replaces that model with five components:
 
-Traditional MCP clients eagerly spawn every configured server on startup and inject every tool's full JSON Schema into every LLM turn (`O(N)` schemas × `T` turns). `mcpgw` replaces that model with five invariants:
+1. **O(1) 2-Tool Surface (`search_tools` + `execute`):** Regardless of how many upstream servers or tools are configured, clients see only two MCP tools (~466 tokens in `tools/list` at `bytes/4`).
+2. **In-Memory BM25 Discovery:** `search_tools` runs Okapi BM25 lexical full-text ranking (keyword matching, not vector embeddings; English and PT-BR diacritic-insensitive) over lazily fetched upstream tool names, descriptions, schema fields, and optional resources, returning compact TypeScript call stubs alongside JSON Schemas.
+3. **Sandboxed JavaScript Runtime ([`goja`](https://github.com/dop251/goja)):** `execute` runs agent-written JavaScript inside a fresh per-call pure-Go VM with wall-clock timeout interruption, captured `console` output (stdout is reserved strictly for JSON-RPC 2.0 frames), and data-race-free concurrent upstream calls via `mcp.parallel([...])` with serialized JS VM access.
+4. **Lazy Singleflight Pool and TTL Cache:** Upstream `stdio`, [Streamable HTTP](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#streamable-http) (`http`), and Server-Sent Events (`sse`) sessions start lazily on first use (`singleflight` deduplicates concurrent starts and identical read calls) and are reaped after `idle_timeout`. Read-only tool calls use an in-memory time-to-live (TTL) cache; successful mutating calls invalidate that server's cached entries while preserving sibling servers and blobs.
+5. **Context Firewall and Shared Local Daemon:** Large `execute` return values (`> max_output_bytes`, default 16 KB) and binary/embedded tool outputs spill automatically to a SHA-256 content-addressed blob store (`~/.mcp_gateway/blobs/<sha256>.<ext>`) verified on read. Multiple local clients share one background Unix Domain Socket (UDS) daemon through `mcpgw connect`.
 
-1. **O(1) 2-Tool Surface (`search_tools` + `execute`):** Regardless of whether you connect 5 or 500 upstream tools, clients only ever see two MCP tools (~466 tokens total).
-2. **Pure-Go BM25 Discovery:** `search_tools` queries an in-memory BM25 index over tool names, descriptions, and resources, returning compact TypeScript call stubs on demand without loading schemas upfront.
-3. **Isolated JavaScript Sandbox (`goja`):** `execute` runs agent-written JS (supporting sync calls, `async`/`await`, `Promise.all`, loops, conditionals, and race-free `mcp.parallel([...])`) inside a fresh per-call VM with hard timeout interruption and isolated `console` capture (stdout is strictly reserved for JSON-RPC 2.0 frames).
-4. **Lazy Singleflight Pool + TTL Cache with Surgical Invalidation:** Upstream `stdio` and Streamable HTTP servers are never spawned until first needed (`idle_timeout` reaps unused processes). Read-only calls hit an in-memory TTL + singleflight cache; mutating calls surgically invalidate *only* the mutated server's cache entries while preserving sibling caches and blobs.
-5. **Context Firewall & Shared Local Daemon:** Oversized JSON outputs (`> max_output_bytes`, default 16 KB) and binary content (images, audio, embedded blobs) automatically spill to a content-addressed SHA-256 blob store (`~/.mcp_gateway/blobs`) with integrity verification on every read (`blobs.read` / `blobs.readJSON`). Multiple clients (Claude Code, Codex CLI, Cursor) share one warm Unix Domain Socket (UDS) daemon via `mcpgw connect`.
-
-```
+```text
 Claude Code / Codex CLI / Cursor
         │  stdio (JSON-RPC 2.0)
         ▼
   mcpgw connect  ──(auto-start UDS bridge)──▶  mcpgw serve --transport uds
                                                   ├── BM25 Tool/Resource Index
                                                   ├── Policy Engine + Secret Redactor
-                                                  ├── goja JS Sandbox (async/await + mcp.parallel)
-                                                  ├── TTL + Singleflight Cache (surgical invalidation)
+                                                  ├── goja JS Sandbox (mcp.call / mcp.parallel)
+                                                  ├── TTL + Singleflight Cache (per-server invalidation)
                                                   ├── SHA-256 Blob Store (Context Firewall)
-                                                  └── Lazy Upstream Pool (stdio / Streamable HTTP)
+                                                  └── Lazy Upstream Pool (stdio / http / sse)
 ```
 
----
+### Tradeoffs and Non-Goals
 
-## Build & Install
+- **Client-side approval opacity:** Clients see only `search_tools` and `execute` (annotated `destructiveHint: true`), so client UIs cannot prompt or auto-approve individual upstream tools without relying on `mcpgw`'s policy layer.
+- **Discovery round-trip and JS generation:** Cold sessions spend one `search_tools` turn before `execute`, and weaker models can emit invalid JavaScript.
+- **MCP protocol subset:** Proxies `tools/*` and `resources/*` only (no `prompts/*`, `sampling/*`, or `roots/*`).
+- **Local single-user scope:** Designed as a single-user local gateway, not a multi-tenant networked proxy.
+
+## Prerequisites, Build and Quick Start
+
+### Prerequisites and Platform Support
+
+- **Go 1.27+** (per [go.mod](go.mod)) to build from source; `make` is optional.
+- **POSIX OS (Linux or macOS):** Required for UDS sockets, POSIX `flock` lockfiles, and detached background daemon sessions (`Setsid`).
+
+### Build and Install
 
 ```bash
-make build                                            # builds static CGO_ENABLED=0 binary -> ./bin/mcpgw
-install -m 0755 ./bin/mcpgw ~/.local/bin/mcpgw        # install to PATH
+make build                                            # builds static binary (CGO_ENABLED=0, stripped) -> ./bin/mcpgw
+mkdir -p ~/.local/bin                                 # ensure target dir exists and is on PATH
+install -m 0755 ./bin/mcpgw ~/.local/bin/mcpgw
 make test-race                                        # go test -race -count=1 ./...
 make lint                                             # go vet ./...
 ```
 
----
-
-## CLI Commands
-
-| Command | Purpose |
-| :--- | :--- |
-| `mcpgw init` | Discover local MCP configs (`--from claude,codex,cursor,project`), sanitize secrets to `${ENV_VAR}`, optionally probe tools, and write a v5.0 manifest (`--out ~/.mcp_gateway/manifest.yaml`). |
-| `mcpgw sync` | Non-destructively merge newly added upstream servers/tools into an existing manifest without overwriting manual overrides. |
-| `mcpgw install` | Atomically register `mcpgw` into Claude Code (`~/.claude.json`), Codex CLI (`~/.codex/config.toml`), or Cursor configs with timestamped `.bak` backups (`--mode alongside\|replace`, `--shared-daemon`). |
-| `mcpgw connect` | Lightweight `stdio <-> UDS` shim used by MCP clients; automatically spawns and locks the shared local daemon if not running. |
-| `mcpgw serve` | Run the gateway directly over `stdio`, `uds`, or `http` (`--manifest`, `--read-only`, `--socket`, `--addr`). |
-| `mcpgw doctor` | Validate manifest schema/env placeholders, run the 5-step Code-Mode MCP self-test (`--self-test`), and optionally ping live upstreams (`--live`). |
-| `mcpgw bench` | Run empirical benchmarks (O(1) token footprint, startup latency, warm/cache timings, Context Firewall compression, `mcp.parallel` speedup). |
-| `mcpgw stats` | Summarize accumulated JSONL telemetry (token savings, cache hit rate, blob offloads, P50/P95 latencies). |
+`make build`, `mise run build`, `make install`, and `mise run install` all build static stripped binaries with `CGO_ENABLED=0`, `-trimpath`, and `-ldflags="-s -w"` (`install` targets write into `GOBIN` / `GOPATH/bin`).
 
 ### Quick Start
 
+By default, manifest-backed subcommands read and write `~/.mcp_gateway/gateway_manifest.yaml` (`stats` reads `~/.mcp_gateway/telemetry.jsonl`). If you omit `--manifest` and that default file does not exist, `serve`, `doctor`, and `bench` fall back to the built-in mock manifest (pass `--manifest mock` on `serve`, `doctor`, `bench`, or `connect` to select mock mode explicitly).
+
+1. **Create a manifest** from existing client configs (`~/.claude.json`, `~/.codex/config.toml`, `~/.cursor/mcp.json`, `./.mcp.json`), or author `~/.mcp_gateway/gateway_manifest.yaml` from scratch using [Manifest and Policy Reference](#manifest-and-policy-reference-v50):
+
 ```bash
-# 1. Generate a sanitized manifest from existing client configs
-mcpgw init --from claude,codex --no-probe --out ~/.mcp_gateway/manifest.yaml
-
-# 2. Validate manifest + run 5-step MCP self-test
-mcpgw doctor --manifest ~/.mcp_gateway/manifest.yaml --self-test
-
-# 3. Register shared-daemon gateway in Claude Code / Codex CLI (creates .bak backups)
-mcpgw install --client claude --mode replace --shared-daemon --manifest ~/.mcp_gateway/manifest.yaml
+mcpgw init --from claude,codex --no-probe
 ```
 
----
+`--no-probe` skips connecting to upstreams during `init`. Manifest schema `v5.0` never stores a static tool list; upstream tools are always discovered lazily at runtime on the first `search_tools` or `execute` call.
 
-## Manifest Format (`v5.0`)
+2. **Export environment variables** referenced in the manifest. `mcpgw init` replaces every non-empty literal `env` value with `${KEY}` and secret-like HTTP headers with `${SERVER_HEADER}` or `Bearer ${SERVER_TOKEN}`. Because `mcpgw connect` auto-spawns the background daemon inheriting the launching client's environment, make sure required variables are exported in the shell or GUI environment that launches your MCP client (or store them via `secret://opq/<key>`, or start `mcpgw serve --transport uds` manually from a shell where those variables are exported).
+
+3. **Validate the manifest and run the 5-step self-test:**
+
+```bash
+mcpgw doctor --manifest ~/.mcp_gateway/gateway_manifest.yaml --self-test
+```
+
+`--self-test` runs 5 in-memory JSON-RPC checks against the built-in mock manifest (`initialize`, `tools/list`, `search_tools`, `execute` parallel + cache hit, and `execute` mutation + per-server invalidation). Add `--live` to ping the live upstreams in your manifest. Unset `${VAR}` placeholders emit `[WARN]` without failing `doctor`'s exit code.
+
+4. **Register `mcpgw` in your MCP client(s):**
+
+```bash
+# Safe first step: add alongside existing servers (creates a timestamped .bak backup)
+mcpgw install --client claude --mode alongside
+
+# Once verified, optionally replace direct upstream entries:
+mcpgw install --client claude,codex,cursor --mode replace
+```
+
+`mcpgw install` defaults to `--client claude,codex,cursor`, `--mode alongside`, `--shared-daemon` (pass `--no-shared-daemon` for standalone `stdio` per client), and `--server-name personal-hybrid-gateway`. To roll back a config change, restore the timestamped backup printed by `install`:
+
+```bash
+cp ~/.claude.json.<UTC-timestamp>.bak ~/.claude.json
+```
+
+## MCP Tool Contract (`search_tools` and `execute`)
+
+### `search_tools`
+
+Discovers upstream tools and (optionally) resources using BM25 keyword ranking.
+
+- **Arguments:** `query` (required; use `"*"` to browse), `server` (optional server filter), `limit` (default `10`, max `50`), `include_resources` (default `false`).
+- **Response:** `{ query, server?, tools[], resources?, warnings?, index_stats, wall_ms }`. Each tool hit includes a compact TypeScript stub (for example `github.list_issues({repo: string, state?: string}) // [read-only] ...`) and the tool's full `input_schema`. Unreachable upstreams add entries to `warnings[]` without failing discovery.
+
+### `execute`
+
+Runs a JavaScript program in a fresh `goja` VM (wrapped in `"use strict"` inside an async IIFE; bare expressions return their value directly).
+
+- **Arguments:** `code` (required), `dry_run` (optional boolean), `timeout_ms` (optional integer, defaults to `gateway.sandbox_timeout` = `30s`, capped at `300000` ms / 5 min).
+- **Response:** `{ result, logs?, offloaded?, dry_run?, dry_run_calls?, upstream_rpcs, cache_hits, blob_offloads, invalidated_servers?, wall_ms }`.
+
+Available sandbox globals (no Node/Web APIs such as `fetch`, `fs`, or `setTimeout`):
+
+```js
+// Synchronous tool call on a server namespace (valid JS identifiers only)
+const issues = mcp.github.list_issues({ repo: "core-platform" });
+
+// Dynamic dispatch (required for tool names with hyphens or computed names)
+const out = mcp.call("my_server", "list-items", { limit: 20 });
+
+// Concurrent Go-side execution (default concurrency 8, max 16; fail-fast on error)
+const [a, b] = mcp.parallel(
+  [
+    { call: "github.list_issues", args: { repo: "core-platform" } },
+    { server: "linear", tool: "list_tasks", args: { team: "platform" } }
+  ],
+  { concurrency: 8 }
+);
+
+// Upstream MCP resources (returns text string, or blob ref map for binary MIME types)
+const doc = resources.read("sre_kb", "runbook://oncall");
+
+// SHA-256-verified blob reads (relative <sha256>.<ext> path from blobs_dir)
+const raw = blobs.read("a1b2...f0.txt");
+const parsed = blobs.readJSON("c3d4...99.json");
+
+// Isolated log capture (console.log / warn / error only; capped at 200 lines)
+console.log("matched:", issues.length);
+return { count: issues.length, sample: a[0] };
+```
+
+- **Concurrency note:** `mcp.<server>.<tool>()` and `mcp.call()` block synchronously on the single `goja` thread. Wrapping them in `Promise.all([...])` runs them **sequentially**; use `mcp.parallel([...])` for concurrent upstream calls.
+- **`dry_run: true` behavior:** Read-only tools execute normally (live or cached). Mutating tools perform zero upstream RPCs, record an entry in `dry_run_calls[]`, and return `{ dry_run: true, server, tool, args }`. Scripts that read real return fields from a mutating call (for example `ticket.id`) will see `undefined` or throw before reaching subsequent mutations.
+- **Context Firewall (two distinct mechanisms):**
+  1. *In-sandbox JS filtering:* Your script filters or aggregates large upstream responses inside `goja` and returns only the small JSON summary.
+  2. *Automatic blob offloading:* If the final JSON returned by `execute` exceeds `max_output_bytes` (default `16384` bytes), `mcpgw` writes it to `~/.mcp_gateway/blobs/<sha256>.<ext>` and returns `{ offloaded: true, blob_path, sha256, size_bytes, preview, hint }` with a UTF-8-safe 2,048-byte `preview`. Upstream image, audio, and all `EmbeddedResource` payloads (including text) always offload to `<sha256>.<ext>` (`{ blob_path, mime_type, sha256, size_bytes, uri? }`). Payloads exceeding `max_blob_bytes` (default 10 MiB) return an error rather than truncating. Clients can also read offloaded blobs over MCP `resources/read` via the `blob://{+path}` URI template.
+
+## CLI Reference and Daemon Operations
+
+Global flags on all commands: `-v`/`--verbose` (debug logs to stderr), `--version`. On `serve`, `doctor`, `bench`, and `connect`, passing `--manifest mock` loads the built-in mock manifest.
+
+| Command | Purpose and Key Flags |
+| :--- | :--- |
+| `mcpgw init` | Scan local MCP configs (`--from claude,codex,cursor,project`), rewrite env/secret headers to placeholders, optionally probe upstreams (`--no-probe`, `--timeout 10s`), and write a manifest (`-o`/`--out`, default `~/.mcp_gateway/gateway_manifest.yaml`). |
+| `mcpgw sync` | Merge newly discovered `upstream_servers` into an existing manifest without overwriting manual overrides or removing orphaned servers (`-m`/`--manifest`, `--from`, `--no-probe`, `--timeout 10s`, `--dry-run`). Does not write tools into the manifest. |
+| `mcpgw install` | Atomically register `mcpgw` in `~/.claude.json`, `~/.codex/config.toml`, and `~/.cursor/mcp.json` with timestamped `.bak` backups (`--client claude,codex,cursor`, `--mode alongside\|replace`, `--shared-daemon` / `--no-shared-daemon`, `-m`/`--manifest`, `--socket`, `--binary`, `--server-name personal-hybrid-gateway`, `--dry-run`). |
+| `mcpgw connect` | Bridge `stdio <-> UDS` and auto-start the shared daemon if unreachable (`-m`/`--manifest`, `--socket ~/.mcp_gateway/daemon.sock`, `--no-auto-start`, `--log ~/.mcp_gateway/daemon.log`, `--start-timeout 10s`, `--watch`, `--read-only`). |
+| `mcpgw serve` | Run the gateway directly over `stdio`, `uds`, or `http` (`-m`/`--manifest`, `-t`/`--transport stdio\|http\|uds`, `--listen 127.0.0.1:7337`, `--socket`, `--bearer-token` / `MCPGW_BEARER_TOKEN`, `--watch`, `--read-only`). |
+| `mcpgw doctor` | Validate manifest and env placeholders (`-m`/`--manifest`), run the 5-step mock self-test (`--self-test`), ping live upstreams (`--live`, `--timeout 10s`), or emit JSON (`--json`). |
+| `mcpgw bench` | Run local schema, startup, cache, JS filtering, and `mcp.parallel` benchmarks (`-m`/`--manifest`, `--json <path\|->`, `--skip-live`, `--timeout 10s`, `--warm-iterations 10`, `--cold-iterations 3`). |
+| `mcpgw stats` | Aggregate JSON Lines (JSONL) telemetry: call counts, upstream RPCs, `ResponseCache` hit counts (not hit rate), blob offloads, estimated token savings, and P50/P95/Avg latencies (`--path` / `--db ~/.mcp_gateway/telemetry.jsonl`, `--since 24h\|7d\|all`, `--json`). |
+
+### HTTP Daemon and Shared UDS Lifecycle
+
+- **HTTP endpoints (`mcpgw serve --transport http`):** Serves Streamable HTTP MCP on `/mcp`, JSON metrics on `/metrics`, and unauthenticated JSON health on `GET /healthz` (returning minimal `{"status":"ok"}`). Set `--bearer-token` or `MCPGW_BEARER_TOKEN` to require constant-time `Authorization: Bearer <token>` on `/mcp` and `/metrics`; non-loopback `--listen` addresses fail closed without a bearer token. Passing `--socket` alongside `--transport http` runs both HTTP and UDS listeners simultaneously.
+- **Hot reload (`--watch`):** Watches the manifest directory via `fsnotify` (200 ms debounce) and reloads policy, redactor, and server changes without dropping unchanged upstream sessions, re-classifying cached tools from their original annotations and updated overrides. Invalid edits are logged and ignored.
+- **Daemon files and manual stop:** There is no `mcpgw daemon` subcommand. The UDS daemon listens on both `~/.mcp_gateway/daemon.sock` (`0600`) and a companion read-only socket `~/.mcp_gateway/daemon.ro.sock` (`0600`, used by `mcpgw connect --read-only`), writes `~/.mcp_gateway/daemon.pid` (`0600`), holds `daemon.lock` (`LOCK_EX|LOCK_NB`), and logs stderr to `~/.mcp_gateway/daemon.log` when auto-started via `connect` (`daemon.spawn.lock` serializes concurrent auto-starts). Stop the shared daemon cleanly with:
+
+```bash
+kill "$(cat ~/.mcp_gateway/daemon.pid)"
+```
+
+## Manifest and Policy Reference (`v5.0`)
+
+Server names under `upstream_servers` must match `^[A-Za-z_][A-Za-z0-9_]*$` so they are valid JavaScript identifiers under `mcp.<server>`.
 
 ```yaml
 version: "5.0"
@@ -82,60 +182,82 @@ gateway:
   max_output_bytes: 16384
   max_blob_bytes: 10485760
   default_cache_ttl: 5m0s
+  max_cache_entries: 1000
+  max_blob_dir_bytes: 268435456   # 256 MiB (oldest-first pruning)
+  max_telemetry_bytes: 52428800   # 50 MiB (rotates to .1)
 
 upstream_servers:
-  blender:
-    transport: stdio
-    mode: live
+  blender:                      # example stdio server (replace with your own MCP server)
+    transport: stdio            # stdio | http (Streamable HTTP) | sse
+    mode: live                  # live | mock
     command: uvx
     args: ["blender-mcp"]
-    idle_timeout: 5m0s
+    env:
+      BLENDER_HOST: "${BLENDER_HOST}"
+    idle_timeout: 5m0s          # idle reaper scans every 30s (stdio, http, sse)
     startup_timeout: 15s
-    max_restarts: 3
-  stt:
+    max_restarts: 3             # set 0 to disable crash restarts
+    cache_ttl: 5m0s             # overrides default_cache_ttl; set 0s to disable cache
+    policy: allow               # allow | deny | dry_run_only
+    read_only_tools: ["get_scene_info"]
+    mutating_tools: []          # highest-priority override forcing mutating classification
+    deny_tools: ["execute_blender_code"]
+
+  remote_api:                   # example Streamable HTTP server
     transport: http
     mode: live
-    url: http://100.81.82.76:8092/mcp
+    url: https://mcp.example.com/mcp
     headers:
-      Authorization: "Bearer ${STT_API_TOKEN}"
+      X-Workspace-ID: "${WORKSPACE_ID}"
+    auth:                       # optional: type none | bearer | oauth2
+      type: bearer              # bearer uses token / token_env (or legacy bearer_token_env)
+      token: "secret://opq/remote_api_token"
+      # For oauth2 client credentials: client_id, client_secret, token_url, scopes
 
 policy:
-  default_action: allow
-  # deny_servers: []
-  # deny_tools: ["server.dangerous_tool"]
-  # read_only_servers: ["prod_db"]
+  read_only: false              # global read-only toggle (also --read-only)
+  default_action: allow         # allow | deny | dry_run_only
+  redact_patterns: []           # extra regex patterns replaced with [REDACTED]
 ```
 
----
+- **Policy precedence:** (1) `upstream_servers.<name>.deny_tools` always denies; (2) effective server policy (`upstream_servers.<name>.policy`, falling back to `policy.default_action`, then `allow`) — `deny` blocks all tools on that server; (3) read-only tools are allowed; (4) mutating tools are blocked unless `dry_run: true` when global `read_only` (`--read-only` or `policy.read_only: true`) or `dry_run_only` applies.
+- **Strict YAML key validation:** Unknown keys at the top level or under `gateway:`, `policy:`, `upstream_servers.<name>:`, and `auth:` fail manifest loading closed so typos cannot silently disable policy rules. Whitelisted v3.5 legacy keys (such as `virtual_tables`, `precompiled_views`, `dag_actions`, and `vfs_mount_dir`) remain ignored for backward compatibility.
+- **Secret placeholders:** Runtime resolution supports `${ENV_VAR}` (fails fast if unset), `secret://opq/<key>` (runs `opq get <key>` via the external `opq` CLI with a 10 s timeout), and an internal `exec:<cmd>` provider that is disabled by default and has no CLI/manifest opt-in flag. During `init`/`sync` live probing, unset `${ENV_VAR}` expands to `""` and `secret://opq/` is not resolved.
 
-## Security, Policy & Context Firewall
+## Security, Trust Boundaries and Known Limitations
 
-- **Zero Raw Secrets on Disk:** `mcpgw init` replaces secret-like env/header values with `${VAR}` placeholders expanded only at runtime. Console logs and error surfaces pass through a secret redactor (`[REDACTED]`).
-- **Policy Enforcement & Dry-Run:** Supports `--read-only` global mode, per-server `read_only` / `allow` / `deny` rules, and `execute({ dry_run: true })` which intercepts mutating tools with zero upstream RPCs while still running read-only tools.
-- **Conservative Read-Only Classification:** Unadvertised or unannotated tools default to mutating so policy and dry-run guards protect them unless explicitly listed in `read_only_tools`.
-- **Context Firewall & Tamper-Evident Blobs:** Any `execute` return payload exceeding `max_output_bytes` (default 16 KB) or binary tool output spills to `~/.mcp_gateway/blobs/<sha256>`. Reading a blob verifies its SHA-256 digest and rejects tampered files (`blobs.ErrDigestMismatch`).
-- **Hard Sandbox Timeouts:** Runaway JS loops (`while (true) {}`) are forcibly interrupted via `vm.Interrupt` when `sandbox_timeout` expires, and unresolved promises fail fast with a clear error.
-- **Local-Only Daemon Security:** UDS sockets use `0600` permissions inside user-owned `~/.mcp_gateway` with flock-serialized daemon startup.
+- **Read-only classification and overrides:** Tool classification runs in five stages: (1) manifest `mutating_tools` (highest priority; forces mutating even over upstream `ReadOnlyHint` or `read_only_tools`), (2) manifest `read_only_tools`, (3) upstream MCP `ReadOnlyHint` (trusted implicitly) and `DestructiveHint`, (4) word-boundary name heuristics (`writePrefixes` and any mutating verb token reject read-only; `query_*` is no longer auto-classified as read-only; `status`, `doctor`, `info`, and `look` require an exact match or suffix such as `_status`, avoiding false positives like `query_db` or `status_reset`), and (5) default mutating (also used for unadvertised tools). Unannotated read tools like `sql_select` still default to mutating unless listed in `read_only_tools`. Manifest `--watch` hot-reload re-classifies all indexed tools from their original annotations and updated overrides.
+- **Secret placeholder scrubbing and redactor scope:** `mcpgw init` rewrites *all* non-empty literal `env` entries (including non-secret config like `LOG_LEVEL`) to `${KEY}`, so unset non-secret variables will fail at runtime unless exported. `mcpgw install` leaves `.bak` backups on disk containing original client configs. At runtime, the secret redactor (`[REDACTED]`) scrubs `console.*` logs, `search_tools` warnings, `telemetry.jsonl` error strings, forwarded upstream `stderr`, and client-facing MCP errors (`execute`, `search_tools`, and `resources/read`). Tool success return values are intentionally not redacted so scripts can inspect structured data; sensitive payloads offloaded to blobs are protected by `0600` file permissions inside `0700` directories.
+- **Sandbox CPU and call-stack limits (no Go heap cap):** `goja` enforces wall-clock timeouts (`sandbox_timeout` / `timeout_ms` up to 300 s), a `256`-frame call-stack limit (`SetMaxCallStackSize(256)`), and fails fast on unresolved promises. Because the Go runtime does not enforce a per-goroutine OS heap cap, a runaway allocation inside one `execute` call can still OOM-kill the shared daemon for all connected clients.
+- **Same-UID shared daemon trust boundary:** UDS socket permissions (`0600`) isolate other OS users, not other processes running under your UID. All clients connected to the shared daemon share one response cache, upstream credential pool, and blob store (`blobs.read` is not scoped per client). Per-session read-only isolation is enforced via the companion `daemon.ro.sock` (`0600`) socket: `mcpgw connect --read-only` dials `daemon.ro.sock` (auto-starting the daemon if needed) and blocks mutations for that session even when sharing a read-write daemon.
+- **Filesystem permissions:** `blobs/`, `telemetry.jsonl`, manifests saved via `manifest.Save()`, `daemon.pid`, and UDS sockets are created with `0700` directories and `0600` files.
+- **HTTP bind guard and authentication:** `mcpgw serve --transport http` defaults to loopback (`127.0.0.1:7337`) with no authentication unless `--bearer-token` / `MCPGW_BEARER_TOKEN` is set, and fails closed if `--listen` binds any non-loopback address without a bearer token. `GET /healthz` is unauthenticated and returns only `{"status":"ok"}`. Put TLS in front of any non-loopback HTTP deployment.
+- **Per-server cache invalidation and staleness:** Mutating calls evict *all* cached entries for the mutated server. External writes performed outside `mcpgw` remain cached until `cache_ttl` expires (set `cache_ttl: 0s` on volatile servers), and mutations that time out or return `isError=true` after applying a side effect do not invalidate the cache.
+- **Bounded resources, offline cooldown, and safe crash retries:** `ResponseCache` is capped at `max_cache_entries` (default `1000`, sweeping expired items and evicting LRU entries at capacity), `blobs/` automatically prunes oldest blobs above `max_blob_dir_bytes` (default `256 MiB`), `telemetry.jsonl` rotates to `telemetry.jsonl.1` at `max_telemetry_bytes` (default `50 MiB`) with non-blocking `Summary()` reads, and the upstream pool stores RPC history in a bounded `1000`-entry ring buffer (`daemon.log` itself is not rotated automatically). Upstream session crashes honor explicit `max_restarts: 0` (default `3`) and only auto-retry read-only calls; non-idempotent mutating calls evict the crashed session without replaying. Unreachable servers in unfiltered `search_tools` enter a `30s` negative-cache cooldown (bypassed by an explicit `server` filter, direct call, or `--watch` reload).
 
----
+## Benchmarks
 
-## Verified Benchmarks
+Results below were collected locally on `mcpgw v5.0.0` using a 5-server local manifest (81 tools across 3D modeling, video editing, CLI utility, and speech-to-text MCP servers). Token counts are approximated as `bytes / 4` over serialized JSON (`mcpgw bench` measures the full `tools/list` payload at 466 tokens; `mcpgw doctor --self-test` reports 481 tokens including JSON-RPC response framing, whereas `doctor`'s `gateway_schema_tokens` and `mcpgw stats` use a simplified schema estimator of ~337 tokens that omits parameter descriptions and annotations).
 
-Measured locally on `mcpgw v5.0.0` against 5 live upstream MCP servers (`blender`, `kdenlive`, `kinocut`, `opq`, `stt`; 81 total tools in the benchmark manifest):
+| Metric | Provenance | Classic MCP | `mcpgw` Code-Mode | Comparison |
+| :--- | :--- | :--- | :--- | :--- |
+| Schema footprint (81 tools) | `[MEASURED - LIVE]` | 22,566 tok/turn | 466 tok/turn (2 tools) | 97.93% reduction (397,800 tok saved over 18 turns) |
+| Projected 500-tool footprint | `[MODELED]` | 145,548 tok/turn | 466 tok/turn (`O(1)`) | 99.68% reduction (linear scaling from measured avg) |
+| Cold gateway startup (5 live servers) | `[MEASURED - LIVE]` | 884.9 ms seq / 443.0 ms par | 0.33 ms (zero-spawn) | Defers upstream spawn (`42–772 ms`) to first call |
+| Warm live RPC / cache hit | `[MEASURED - LIVE]` | 42–772 ms cold | 6.59 ms warm / 0.74 ms hit | Up to 322× faster (cold live call vs warm cache hit) |
+| In-sandbox JS filtering (live tool) | `[MEASURED - LIVE]` | 142,456 B raw payload | 21 B JS-filtered summary | 99.99% reduction (JS filtering, not blob offload) |
+| In-sandbox JS filtering (500-row logs) | `[MEASURED - MOCK]` | 153,483 B raw payload | 83 B JS-filtered (0.78 ms) | 99.95% reduction (synthetic mock payload) |
+| Parallel wave (3 × 25 ms delay) | `[MEASURED - MOCK]` | 77.88 ms sequential | 25.86 ms (`mcp.parallel`) | 3.01× speedup (synthetic mock delay) |
+| 18-operation end-to-end (E2E) session | `[MODELED]` | 49.21 s (18 turns) | 7.28 s (4 Code-Mode turns) | 85.21% faster (6.76×; 33.5% at equal 18 turns) |
 
-| Metric | Classic MCP | `mcpgw` Code-Mode | Improvement |
-| :--- | ---: | ---: | ---: |
-| **Schema footprint (81 tools)** | 22,566 tok/turn | **466 tok/turn** (2 tools) | **97.93% reduction** (397,800 tok saved / 18 turns) |
-| **Projected 500-tool footprint** | 145,548 tok/turn | **466 tok/turn** (`O(1)`) | **99.68% reduction** |
-| **Cold startup (5 live servers)** | 884.9 ms seq / 443.0 ms par | **0.33 ms** (zero-spawn) | **2,717×** vs seq / **1,360×** vs par |
-| **Warm live RPC / cache hit** | 42–772 ms cold | **6.59 ms** warm / **0.74 ms** hit | Up to **322×** faster (`kdenlive`) |
-| **Context Firewall (`kinocut`)** | 142,456 B raw payload | **21 B** filtered | **99.99% reduction** |
-| **Context Firewall (153 KB logs)** | 153,483 B raw payload | **83 B** filtered (0.78 ms) | **99.95% reduction** (1,849×) |
-| **Parallel wave (3 × 25 ms)** | 77.88 ms sequential | **25.86 ms** (`mcp.parallel`) | **3.01× speedup** |
-| **Modeled 18-turn E2E session** | 49.21 s (18 turns) | **7.28 s** (4 Code-Mode turns) | **85.21% faster** (**6.76×**; 33.5% at equal turns) |
+Notes on methodology:
 
-Run your own benchmark anytime (writing output outside the repo):
+- Cold startup (`0.33 ms`) measures gateway initialization with zero upstreams spawned; individual upstream startup latency is deferred to the first tool call on that server.
+- Both filtering rows measure agent-written JavaScript filtering inside `execute` rather than automatic `max_output_bytes` blob offloading.
+- The modeled E2E session combines measured local startup, token counts, and execution timings with fixed model parameters: `25,000 tok/s` prefill throughput, `1.8 s/turn` base inference latency, 18 Classic turns vs 4 Code-Mode turns.
+
+Run your own benchmark locally (add `--skip-live` for a hermetic mock-only run):
 
 ```bash
-mcpgw bench --manifest ~/.mcp_gateway/manifest.yaml --out ~/.mcp_gateway/bench_results.json
+mcpgw bench --manifest ~/.mcp_gateway/gateway_manifest.yaml --json ~/.mcp_gateway/bench_results.json
 ```

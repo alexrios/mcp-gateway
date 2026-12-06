@@ -38,6 +38,14 @@ func newTestGateway(t *testing.T) *server.GatewayServer {
 
 func connectViaShim(t *testing.T, ctx context.Context, sockPath string) (*mcp.ClientSession, *bytes.Buffer, func()) {
 	t.Helper()
+	return connectViaShimWithOpts(t, ctx, ConnectOptions{
+		SocketPath: sockPath,
+		AutoStart:  false,
+	})
+}
+
+func connectViaShimWithOpts(t *testing.T, ctx context.Context, opts ConnectOptions) (*mcp.ClientSession, *bytes.Buffer, func()) {
+	t.Helper()
 
 	c2sR, c2sW := io.Pipe()
 	s2cR, s2cW := io.Pipe()
@@ -50,10 +58,7 @@ func connectViaShim(t *testing.T, ctx context.Context, sockPath string) (*mcp.Cl
 	shimDone := make(chan error, 1)
 	go func() {
 		defer s2cW.Close()
-		shimDone <- ConnectStdio(shimCtx, ConnectOptions{
-			SocketPath: sockPath,
-			AutoStart:  false,
-		}, c2sR, teeOut)
+		shimDone <- ConnectStdio(shimCtx, opts, c2sR, teeOut)
 	}()
 
 	client := mcp.NewClient(&mcp.Implementation{Name: "uds-test-client", Version: "1.0.0"}, nil)
@@ -158,13 +163,21 @@ func TestTwoConcurrentClientsSharedUDSCache(t *testing.T) {
 		t.Fatalf("daemon.Start: %v", err)
 	}
 
-	// Verify 0600 permissions on socket and PID file creation.
+	// Verify 0600 permissions on primary & companion read-only sockets and PID file creation.
 	info, err := os.Stat(sockPath)
 	if err != nil {
 		t.Fatalf("stat socket: %v", err)
 	}
 	if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Fatalf("expected socket mode 0600, got %o", perm)
+	}
+	roSockPath := ReadOnlySocketPath(sockPath)
+	roInfo, err := os.Stat(roSockPath)
+	if err != nil {
+		t.Fatalf("stat companion read-only socket %q: %v", roSockPath, err)
+	}
+	if perm := roInfo.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected read-only socket mode 0600, got %o", perm)
 	}
 	if _, err := os.Stat(pidPath); err != nil {
 		t.Fatalf("expected PID file at %s: %v", pidPath, err)
@@ -283,6 +296,9 @@ func TestTwoConcurrentClientsSharedUDSCache(t *testing.T) {
 	if _, err := os.Stat(sockPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected socket file removed after shutdown, stat err=%v", err)
 	}
+	if _, err := os.Stat(roSockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected read-only socket file removed after shutdown, stat err=%v", err)
+	}
 	if _, err := os.Stat(pidPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected PID file removed after shutdown, stat err=%v", err)
 	}
@@ -344,7 +360,7 @@ func TestStreamableHTTPHealthzAndMetrics(t *testing.T) {
 		t.Fatalf("unexpected HTTP execute output: %+v", eOut)
 	}
 
-	// 2. Check GET /healthz.
+	// 2. Check GET /healthz returns strictly minimal {"status":"ok"} with no unauthenticated metadata leakage.
 	healthResp, err := http.Get(baseURL + "/healthz")
 	if err != nil {
 		t.Fatalf("GET /healthz: %v", err)
@@ -353,12 +369,12 @@ func TestStreamableHTTPHealthzAndMetrics(t *testing.T) {
 	if healthResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /healthz status=%d", healthResp.StatusCode)
 	}
-	var health HealthResponse
-	if err := json.NewDecoder(healthResp.Body).Decode(&health); err != nil {
+	var rawHealth map[string]any
+	if err := json.NewDecoder(healthResp.Body).Decode(&rawHealth); err != nil {
 		t.Fatalf("decode /healthz: %v", err)
 	}
-	if health.Status != "ok" || health.PID <= 0 {
-		t.Fatalf("unexpected /healthz body: %+v", health)
+	if len(rawHealth) != 1 || rawHealth["status"] != "ok" {
+		t.Fatalf("expected minimal /healthz {\"status\":\"ok\"}, got: %+v", rawHealth)
 	}
 
 	// 3. Check GET /metrics.
@@ -442,5 +458,144 @@ func TestHTTPBearerTokenAuth(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("expected 200 on authenticated /metrics, got %d", resp.StatusCode)
+	}
+}
+
+func TestSharedDaemonReadOnlySocketIsolation(t *testing.T) {
+	gw := newTestGateway(t)
+
+	tmpDir, err := os.MkdirTemp("", "mcpgw-ro-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	sockPath := filepath.Join(tmpDir, "d.sock")
+	d, err := New(gw, Config{
+		SocketPath: sockPath,
+	})
+	if err != nil {
+		t.Fatalf("daemon.New: %v", err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start: %v", err)
+	}
+	defer func() {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		if err := d.Shutdown(shutCtx); err != nil {
+			t.Errorf("daemon.Shutdown: %v", err)
+		}
+	}()
+
+	// Connect RW client on primary daemon.sock and RO client (ConnectOptions{ReadOnly: true}) on daemon.ro.sock.
+	rwSess, _, rwCleanup := connectViaShimWithOpts(t, ctx, ConnectOptions{
+		SocketPath: sockPath,
+		AutoStart:  false,
+		ReadOnly:   false,
+	})
+	defer rwCleanup()
+
+	roSess, _, roCleanup := connectViaShimWithOpts(t, ctx, ConnectOptions{
+		SocketPath: sockPath,
+		AutoStart:  false,
+		ReadOnly:   true,
+	})
+	defer roCleanup()
+
+	readCode := `return mcp.github.list_issues({ repo: "core-platform" }).map(i => i.id);`
+	mutCode := `return mcp.slack.post_message({ channel: "#ops", text: "deploy" });`
+
+	// 1. RW client warms shared cache.
+	rwReadRes, err := rwSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      server.ToolExecute,
+		Arguments: map[string]any{"code": readCode},
+	})
+	if err != nil {
+		t.Fatalf("RW read failed: %v", err)
+	}
+	rwReadOut := decodeExecuteOutput(t, rwReadRes)
+	if rwReadOut.UpstreamRPCs != 1 || rwReadOut.CacheHits != 0 {
+		t.Fatalf("expected RW cold read (rpcs=1, hits=0), got %+v", rwReadOut)
+	}
+
+	// 2. RO client connects to companion daemon.ro.sock: read succeeds AND hits shared cache!
+	roReadRes, err := roSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      server.ToolExecute,
+		Arguments: map[string]any{"code": readCode},
+	})
+	if err != nil {
+		t.Fatalf("RO read failed: %v", err)
+	}
+	roReadOut := decodeExecuteOutput(t, roReadRes)
+	if roReadOut.UpstreamRPCs != 0 || roReadOut.CacheHits < 1 {
+		t.Fatalf("expected RO client to hit shared warm cache (rpcs=0, hits>=1), got %+v", roReadOut)
+	}
+
+	// 3. RO client attempting mutation on shared RW daemon MUST be rejected with read-only error!
+	roMutRes, roMutErr := roSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      server.ToolExecute,
+		Arguments: map[string]any{"code": mutCode},
+	})
+	mutErrMsg := ""
+	if roMutErr != nil {
+		mutErrMsg = roMutErr.Error()
+	} else if roMutRes != nil && roMutRes.IsError {
+		for _, c := range roMutRes.Content {
+			if tc, ok := c.(*mcp.TextContent); ok {
+				mutErrMsg += tc.Text
+			}
+		}
+	} else {
+		t.Fatalf("expected RO client mutation to be rejected, got success: %+v", roMutRes)
+	}
+	if !strings.Contains(strings.ToLower(mutErrMsg), "read-only") {
+		t.Fatalf("expected read-only error message, got: %q", mutErrMsg)
+	}
+
+	// 4. Sibling RW client on daemon.sock still succeeds on the exact same mutation!
+	rwMutRes, err := rwSess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      server.ToolExecute,
+		Arguments: map[string]any{"code": mutCode},
+	})
+	if err != nil {
+		t.Fatalf("RW mutation failed: %v", err)
+	}
+	rwMutOut := decodeExecuteOutput(t, rwMutRes)
+	if rwMutOut.UpstreamRPCs != 1 {
+		t.Fatalf("expected sibling RW mutation to execute (rpcs=1), got %+v", rwMutOut)
+	}
+}
+
+func TestNonLoopbackHTTPBindRequiresBearerToken(t *testing.T) {
+	gw := newTestGateway(t)
+
+	for _, addr := range []string{"0.0.0.0:0", "[::]:0", ":0"} {
+		if _, err := New(gw, Config{HTTPListen: addr}); !errors.Is(err, ErrInsecureHTTPBind) {
+			t.Fatalf("expected ErrInsecureHTTPBind for %q without bearer token, got: %v", addr, err)
+		}
+	}
+
+	// Non-loopback WITH bearer token is permitted.
+	d, err := New(gw, Config{
+		HTTPListen:  "0.0.0.0:0",
+		BearerToken: "required-for-network-bind",
+	})
+	if err != nil {
+		t.Fatalf("expected non-loopback HTTP bind with bearer token to succeed, got: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := d.Start(ctx); err != nil {
+		t.Fatalf("daemon.Start with bearer token on 0.0.0.0:0: %v", err)
+	}
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer shutCancel()
+	if err := d.Shutdown(shutCtx); err != nil {
+		t.Fatalf("daemon.Shutdown: %v", err)
 	}
 }

@@ -24,23 +24,25 @@ import (
 )
 
 const (
-	defaultSearchLimit    = 10
-	maxSearchLimit        = 50
-	defaultIndexParallel  = 8
-	maxSandboxTimeoutMS   = 300_000
-	defaultOffloadPreview = 2048
+	defaultSearchLimit     = 10
+	maxSearchLimit         = 50
+	defaultIndexParallel   = 8
+	maxSandboxTimeoutMS    = 300_000
+	defaultOffloadPreview  = 2048
+	defaultOfflineCooldown = 30 * time.Second
 )
 
 // Option customizes a Gateway created via NewGateway.
 type Option func(*gatewayOptions)
 
 type gatewayOptions struct {
-	logger         *slog.Logger
-	poolOpts       []upstream.PoolOption
-	cacheOpts      []cache.Option
-	globalReadOnly bool
-	secretResolver upstream.SecretResolver
-	telemetryStore *telemetry.Store
+	logger          *slog.Logger
+	poolOpts        []upstream.PoolOption
+	cacheOpts       []cache.Option
+	globalReadOnly  bool
+	secretResolver  upstream.SecretResolver
+	telemetryStore  *telemetry.Store
+	offlineCooldown time.Duration
 }
 
 // WithLogger configures the structured logger (must write to stderr or io.Discard, never stdout).
@@ -91,6 +93,16 @@ func WithTelemetryStore(store *telemetry.Store) Option {
 	}
 }
 
+// WithOfflineCooldown overrides the negative-cache cooldown duration before SearchTools
+// re-dials a previously unreachable upstream server (defaults to 30s).
+func WithOfflineCooldown(d time.Duration) Option {
+	return func(o *gatewayOptions) {
+		if d > 0 {
+			o.offlineCooldown = d
+		}
+	}
+}
+
 // SearchToolsRequest specifies parameters for Gateway.SearchTools.
 type SearchToolsRequest struct {
 	Query            string `json:"query" jsonschema:"Search query or '*' to browse."`
@@ -112,9 +124,10 @@ type SearchToolsResult struct {
 
 // ExecuteRequest specifies parameters for Gateway.Execute.
 type ExecuteRequest struct {
-	Code      string `json:"code" jsonschema:"JS program calling mcp.<server>.<tool>(args) or mcp.parallel(specs)."`
-	DryRun    bool   `json:"dry_run,omitempty" jsonschema:"Preview mutations without calling upstreams."`
-	TimeoutMS int    `json:"timeout_ms,omitempty" jsonschema:"Optional timeout in ms."`
+	Code          string `json:"code" jsonschema:"JS program calling mcp.<server>.<tool>(args) or mcp.parallel(specs)."`
+	DryRun        bool   `json:"dry_run,omitempty" jsonschema:"Preview mutations without calling upstreams."`
+	TimeoutMS     int    `json:"timeout_ms,omitempty" jsonschema:"Optional timeout in ms."`
+	ForceReadOnly bool   `json:"-"` // Server-enforced per-session read-only override; never exposed in JSON/MCP schema.
 }
 
 // DryRunCall describes a mutating tool call intercepted while dry_run=true.
@@ -138,25 +151,40 @@ type ExecuteResult struct {
 	WallMS             float64      `json:"wall_ms"`
 }
 
+type offlineFailure struct {
+	failedAt time.Time
+	reason   string
+}
+
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
 // Gateway is the core Code-Mode MCP runtime uniting lazy upstream multiplexing,
 // BM25 tool discovery, isolated goja JavaScript execution, TTL response caching,
 // SHA-256 blob offloading, policy authorization, secret redaction, and telemetry.
 type Gateway struct {
-	mu             sync.RWMutex
-	manifest       *manifest.Manifest
-	pool           *upstream.Pool
-	cache          *cache.ResponseCache
-	blobs          *blobs.Store
-	index          *index.Index
-	policy         *policy.Engine
-	redactor       *policy.Redactor
-	telemetry      *telemetry.Store
-	ownsTelemetry  bool
-	logger         *slog.Logger
-	globalReadOnly bool
+	mu              sync.RWMutex
+	manifest        *manifest.Manifest
+	pool            *upstream.Pool
+	cache           *cache.ResponseCache
+	blobs           *blobs.Store
+	index           *index.Index
+	policy          *policy.Engine
+	redactor        *policy.Redactor
+	telemetry       *telemetry.Store
+	ownsTelemetry   bool
+	logger          *slog.Logger
+	globalReadOnly  bool
+	offlineCooldown time.Duration
 
 	indexedServers map[string]bool
 	indexedRes     map[string]bool
+	offlineServers map[string]offlineFailure
 	indexSF        singleflight.Group
 	resIndexSF     singleflight.Group
 	closeOnce      sync.Once
@@ -174,8 +202,9 @@ func NewGateway(ctx context.Context, m *manifest.Manifest, opts ...Option) (*Gat
 	}
 
 	cfg := gatewayOptions{
-		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
-		secretResolver: policy.NewSecretResolver(),
+		logger:          slog.New(slog.NewTextHandler(io.Discard, nil)),
+		secretResolver:  policy.NewSecretResolver(),
+		offlineCooldown: defaultOfflineCooldown,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -200,7 +229,7 @@ func NewGateway(ctx context.Context, m *manifest.Manifest, opts ...Option) (*Gat
 		return nil, fmt.Errorf("sandbox: compile redactor: %w", err)
 	}
 
-	blobStore, err := blobs.NewStore(cloned.Gateway.BlobsDir, cloned.Gateway.MaxBlobBytes)
+	blobStore, err := blobs.NewStoreWithLimit(cloned.Gateway.BlobsDir, cloned.Gateway.MaxBlobBytes, cloned.Gateway.MaxBlobDirBytes)
 	if err != nil {
 		return nil, fmt.Errorf("sandbox: init blob store: %w", err)
 	}
@@ -208,37 +237,43 @@ func NewGateway(ctx context.Context, m *manifest.Manifest, opts ...Option) (*Gat
 	telStore := cfg.telemetryStore
 	ownsTel := false
 	if telStore == nil {
-		telStore, err = telemetry.Open(cloned.Gateway.TelemetryPath)
+		telStore, err = telemetry.OpenWithMaxBytes(cloned.Gateway.TelemetryPath, cloned.Gateway.MaxTelemetryBytes)
 		if err != nil {
 			return nil, fmt.Errorf("sandbox: open telemetry store: %w", err)
 		}
 		ownsTel = true
 	}
 
-	respCache := cache.NewResponseCache(cfg.cacheOpts...)
+	cacheOpts := make([]cache.Option, 0, len(cfg.cacheOpts)+1)
+	cacheOpts = append(cacheOpts, cache.WithMaxEntries(cloned.Gateway.MaxCacheEntries))
+	cacheOpts = append(cacheOpts, cfg.cacheOpts...)
+	respCache := cache.NewResponseCache(cacheOpts...)
 	idx := index.New()
 	idx.ConfigureFromManifest(cloned)
 
 	gw := &Gateway{
-		manifest:       cloned,
-		cache:          respCache,
-		blobs:          blobStore,
-		index:          idx,
-		policy:         polEngine,
-		redactor:       redactor,
-		telemetry:      telStore,
-		ownsTelemetry:  ownsTel,
-		logger:         cfg.logger,
-		globalReadOnly: cfg.globalReadOnly || cloned.Policy.ReadOnly,
-		indexedServers: make(map[string]bool),
-		indexedRes:     make(map[string]bool),
+		manifest:        cloned,
+		cache:           respCache,
+		blobs:           blobStore,
+		index:           idx,
+		policy:          polEngine,
+		redactor:        redactor,
+		telemetry:       telStore,
+		ownsTelemetry:   ownsTel,
+		logger:          cfg.logger,
+		globalReadOnly:  cfg.globalReadOnly || cloned.Policy.ReadOnly,
+		offlineCooldown: cfg.offlineCooldown,
+		indexedServers:  make(map[string]bool),
+		indexedRes:      make(map[string]bool),
+		offlineServers:  make(map[string]offlineFailure),
 	}
 
-	poolOpts := make([]upstream.PoolOption, 0, len(cfg.poolOpts)+5)
+	poolOpts := make([]upstream.PoolOption, 0, len(cfg.poolOpts)+6)
 	poolOpts = append(poolOpts,
 		upstream.WithLogger(cfg.logger),
 		upstream.WithRPCTimeout(cloned.Gateway.EffectiveRPCTimeout()),
 		upstream.WithSecretResolver(cfg.secretResolver),
+		upstream.WithRedactor(redactor),
 		upstream.WithOnToolListChanged(func(server string) {
 			gw.invalidateServerIndex(server)
 		}),
@@ -280,7 +315,62 @@ func (g *Gateway) invalidateServerIndex(server string) {
 	g.mu.Lock()
 	delete(g.indexedServers, server)
 	delete(g.indexedRes, server)
+	delete(g.offlineServers, server)
 	g.mu.Unlock()
+}
+
+// RedactString scrubs known secret patterns from s using the active policy redactor.
+func (g *Gateway) RedactString(s string) string {
+	g.mu.RLock()
+	r := g.redactor
+	g.mu.RUnlock()
+	if r == nil {
+		return s
+	}
+	return r.RedactString(s)
+}
+
+func (g *Gateway) redactError(err error) error {
+	if err == nil {
+		return nil
+	}
+	orig := err.Error()
+	redacted := g.RedactString(orig)
+	if redacted == orig {
+		return err
+	}
+	return &redactedError{msg: redacted, err: err}
+}
+
+func (g *Gateway) clearOfflineCooldown(server string) {
+	g.mu.Lock()
+	delete(g.offlineServers, server)
+	g.mu.Unlock()
+}
+
+func (g *Gateway) checkOfflineCooldown(server string, now time.Time) (string, bool) {
+	g.mu.RLock()
+	fail, ok := g.offlineServers[server]
+	cooldown := g.offlineCooldown
+	g.mu.RUnlock()
+	if !ok || cooldown <= 0 {
+		return "", false
+	}
+	if now.Sub(fail.failedAt) < cooldown {
+		return fail.reason, true
+	}
+	return "", false
+}
+
+func (g *Gateway) recordOfflineFailure(server string, err error) string {
+	reason := g.RedactString(err.Error())
+	g.mu.Lock()
+	g.offlineServers[server] = offlineFailure{
+		failedAt: time.Now(),
+		reason:   reason,
+	}
+	g.mu.Unlock()
+	return reason
 }
 
 // SearchTools lazily indexes matching live upstream servers concurrently (tolerating unreachable
@@ -302,8 +392,9 @@ func (g *Gateway) SearchTools(ctx context.Context, req SearchToolsRequest) (*Sea
 	serverFilter := strings.TrimSpace(req.Server)
 	targets, err := g.targetServersForSearch(serverFilter)
 	if err != nil {
-		g.recordTelemetry(ctx, "search_tools", elapsedMS(start), 0, 0, 0, err)
-		return nil, err
+		redactedErr := g.redactError(err)
+		g.recordTelemetry(ctx, "search_tools", elapsedMS(start), 0, 0, 0, redactedErr)
+		return nil, redactedErr
 	}
 
 	var (
@@ -317,33 +408,44 @@ func (g *Gateway) SearchTools(ctx context.Context, req SearchToolsRequest) (*Sea
 	}
 
 	// Lazily index unindexed servers concurrently; an individual offline server never fails discovery.
+	now := time.Now()
 	eg, egCtx := errgroup.WithContext(ctx)
 	eg.SetLimit(defaultIndexParallel)
 	for _, srvName := range targets {
 		name := srvName
 		eg.Go(func() error {
+			if serverFilter != "" {
+				// Explicit server filter clears cooldown so the caller can probe/recover immediately.
+				g.clearOfflineCooldown(name)
+			} else if reason, inCooldown := g.checkOfflineCooldown(name, now); inCooldown {
+				addWarning(fmt.Sprintf("server %q tools unavailable (cached offline): %s", name, reason))
+				return nil
+			}
 			if idxErr := g.ensureServerIndexed(egCtx, name); idxErr != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				g.logger.Warn("lazy tool indexing failed for server", "server", name, "err", idxErr)
-				addWarning(fmt.Sprintf("server %q tools unavailable: %s", name, g.redactor.RedactString(idxErr.Error())))
+				reason := g.recordOfflineFailure(name, idxErr)
+				g.logger.Warn("lazy tool indexing failed for server", "server", name, "err", reason)
+				addWarning(fmt.Sprintf("server %q tools unavailable: %s", name, reason))
 				return nil
 			}
+			g.clearOfflineCooldown(name)
 			if req.IncludeResources {
 				if resErr := g.ensureServerResourcesIndexed(egCtx, name); resErr != nil {
 					if ctx.Err() != nil {
 						return ctx.Err()
 					}
-					g.logger.Debug("lazy resource indexing skipped for server", "server", name, "err", resErr)
+					g.logger.Debug("lazy resource indexing skipped for server", "server", name, "err", g.RedactString(resErr.Error()))
 				}
 			}
 			return nil
 		})
 	}
 	if err := eg.Wait(); err != nil {
-		g.recordTelemetry(ctx, "search_tools", elapsedMS(start), 0, 0, 0, err)
-		return nil, err
+		redactedErr := g.redactError(err)
+		g.recordTelemetry(ctx, "search_tools", elapsedMS(start), 0, 0, 0, redactedErr)
+		return nil, redactedErr
 	}
 
 	stats := g.index.Stats()
@@ -515,6 +617,7 @@ func (g *Gateway) ReloadManifest(ctx context.Context, next *manifest.Manifest) e
 	g.manifest = cloned
 	g.policy = polEngine
 	g.redactor = redactor
+	clear(g.offlineServers)
 
 	for _, name := range removed {
 		delete(g.indexedServers, name)
@@ -530,6 +633,7 @@ func (g *Gateway) ReloadManifest(ctx context.Context, next *manifest.Manifest) e
 	}
 	g.mu.Unlock()
 
+	g.pool.SetRedactor(redactor)
 	g.pool.UpdateServers(upstream.ServersFromManifest(cloned))
 	g.index.ConfigureFromManifest(cloned)
 
@@ -612,7 +716,7 @@ func (g *Gateway) ReadResource(ctx context.Context, uri string) ([]byte, string,
 		relPath := strings.TrimPrefix(trimmed, "blob://")
 		data, ref, err := g.blobs.Read(relPath)
 		if err != nil {
-			return nil, "", err
+			return nil, "", g.redactError(err)
 		}
 		return data, ref.MimeType, nil
 	}
@@ -620,7 +724,11 @@ func (g *Gateway) ReadResource(ctx context.Context, uri string) ([]byte, string,
 	// Look up owning server in the index first.
 	for _, r := range g.index.AllResources() {
 		if r.URI == trimmed {
-			return g.pool.ReadResource(ctx, r.Server, trimmed)
+			data, mt, err := g.pool.ReadResource(ctx, r.Server, trimmed)
+			if err != nil {
+				return nil, "", g.redactError(err)
+			}
+			return data, mt, nil
 		}
 	}
 
@@ -640,7 +748,7 @@ func (g *Gateway) ReadResource(ctx context.Context, uri string) ([]byte, string,
 		}
 	}
 
-	return nil, "", fmt.Errorf("%w: %s", upstream.ErrUnknownResource, trimmed)
+	return nil, "", g.redactError(fmt.Errorf("%w: %s", upstream.ErrUnknownResource, trimmed))
 }
 
 // SearchToolsDescription returns the strictly O(1) MCP tool description for search_tools.
@@ -723,7 +831,7 @@ func (g *Gateway) recordTelemetry(ctx context.Context, tool string, wallMS float
 		GatewaySchemaTokens: gwTok,
 	}
 	if err != nil {
-		ev.Error = g.redactor.RedactString(err.Error())
+		ev.Error = g.RedactString(err.Error())
 	}
 	_ = g.telemetry.Record(ctx, ev)
 }
@@ -865,8 +973,15 @@ func cloneManifest(src *manifest.Manifest) *manifest.Manifest {
 				}
 				srvCopy.Auth = &authCopy
 			}
+			if v.MaxRestarts != nil {
+				mr := *v.MaxRestarts
+				srvCopy.MaxRestarts = &mr
+			}
 			if len(v.ReadOnlyTools) > 0 {
 				srvCopy.ReadOnlyTools = append([]string(nil), v.ReadOnlyTools...)
+			}
+			if len(v.MutatingTools) > 0 {
+				srvCopy.MutatingTools = append([]string(nil), v.MutatingTools...)
 			}
 			if len(v.DenyTools) > 0 {
 				srvCopy.DenyTools = append([]string(nil), v.DenyTools...)

@@ -8,9 +8,11 @@ import (
 	"mime"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/alexrios/mcp-gateway/internal/manifest"
 	"github.com/alexrios/mcp-gateway/internal/policy"
@@ -36,20 +38,32 @@ type Ref struct {
 }
 
 // Store is a zero-SQLite, content-addressed SHA-256 blob store strictly confined
-// under dir via policy.SafeJoin with atomic writes and tamper verification on Read.
+// under dir via policy.SafeJoin with atomic writes, oldest-first directory pruning,
+// and tamper verification on Read.
 type Store struct {
-	dir      string
-	maxBytes int64
+	dir           string
+	maxBytes      int64
+	maxTotalBytes int64
 
 	mu       sync.RWMutex
+	pruneMu  sync.Mutex
 	verified map[string]Ref // relPath -> last verified Ref
 	hits     atomic.Int64
 }
 
-// NewStore initializes a blob Store confined to dir.
+// NewStore initializes a blob Store confined to dir using the default total
+// directory size cap (manifest.DefaultMaxBlobDirBytes).
 // If dir is empty, manifest.DefaultBlobsDir is used.
 // If maxBytes <= 0, manifest.DefaultMaxBlobBytes is used.
 func NewStore(dir string, maxBytes int64) (*Store, error) {
+	return NewStoreWithLimit(dir, maxBytes, manifest.DefaultMaxBlobDirBytes)
+}
+
+// NewStoreWithLimit initializes a blob Store confined to dir with explicit per-blob
+// (maxBlobBytes) and total-directory (maxTotalBytes) byte limits.
+// If dir is empty, manifest.DefaultBlobsDir is used.
+// Non-positive limits fall back to manifest.DefaultMaxBlobBytes and manifest.DefaultMaxBlobDirBytes.
+func NewStoreWithLimit(dir string, maxBlobBytes, maxTotalBytes int64) (*Store, error) {
 	if strings.TrimSpace(dir) == "" {
 		dir = manifest.DefaultBlobsDir
 	}
@@ -61,20 +75,24 @@ func NewStore(dir string, maxBytes int64) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("blobs: resolve dir: %w", err)
 	}
-	if err := os.MkdirAll(absDir, 0o755); err != nil {
+	if err := os.MkdirAll(absDir, 0o700); err != nil {
 		return nil, fmt.Errorf("blobs: create dir %q: %w", absDir, err)
 	}
 	realDir, err := filepath.EvalSymlinks(absDir)
 	if err != nil {
 		return nil, fmt.Errorf("blobs: eval symlinks %q: %w", absDir, err)
 	}
-	if maxBytes <= 0 {
-		maxBytes = manifest.DefaultMaxBlobBytes
+	if maxBlobBytes <= 0 {
+		maxBlobBytes = manifest.DefaultMaxBlobBytes
+	}
+	if maxTotalBytes <= 0 {
+		maxTotalBytes = manifest.DefaultMaxBlobDirBytes
 	}
 	return &Store{
-		dir:      realDir,
-		maxBytes: maxBytes,
-		verified: make(map[string]Ref),
+		dir:           realDir,
+		maxBytes:      maxBlobBytes,
+		maxTotalBytes: maxTotalBytes,
+		verified:      make(map[string]Ref),
 	}, nil
 }
 
@@ -119,7 +137,7 @@ func (s *Store) Put(mimeType string, data []byte) (Ref, error) {
 	}
 
 	if needWrite {
-		if err := atomicWriteFile(fullPath, data, 0o644); err != nil {
+		if err := atomicWriteFile(fullPath, data, 0o600); err != nil {
 			return Ref{}, fmt.Errorf("blobs: write %q: %w", relPath, err)
 		}
 	}
@@ -128,7 +146,74 @@ func (s *Store) Put(mimeType string, data []byte) (Ref, error) {
 	s.verified[relPath] = ref
 	s.mu.Unlock()
 
+	if s.maxTotalBytes > 0 {
+		s.pruneIfNeeded(relPath)
+	}
+
 	return ref, nil
+}
+
+type blobDiskEntry struct {
+	name    string
+	size    int64
+	modTime time.Time
+}
+
+func (s *Store) pruneIfNeeded(keepRelPath string) {
+	s.pruneMu.Lock()
+	defer s.pruneMu.Unlock()
+
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return
+	}
+
+	var (
+		totalSize  int64
+		candidates []blobDiskEntry
+	)
+	for _, entry := range entries {
+		name := entry.Name()
+		if entry.IsDir() || strings.HasPrefix(name, ".mcpgw-blob-") {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		sz := info.Size()
+		totalSize += sz
+		if name != keepRelPath {
+			candidates = append(candidates, blobDiskEntry{
+				name:    name,
+				size:    sz,
+				modTime: info.ModTime(),
+			})
+		}
+	}
+
+	if totalSize <= s.maxTotalBytes || len(candidates) == 0 {
+		return
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if !candidates[i].modTime.Equal(candidates[j].modTime) {
+			return candidates[i].modTime.Before(candidates[j].modTime)
+		}
+		return candidates[i].name < candidates[j].name
+	})
+
+	for _, c := range candidates {
+		if totalSize <= s.maxTotalBytes {
+			break
+		}
+		if err := os.Remove(filepath.Join(s.dir, c.name)); err == nil || errors.Is(err, os.ErrNotExist) {
+			totalSize -= c.size
+			s.mu.Lock()
+			delete(s.verified, c.name)
+			s.mu.Unlock()
+		}
+	}
 }
 
 // Read validates relPath via policy.SafeJoin, reads the blob from disk, verifies its

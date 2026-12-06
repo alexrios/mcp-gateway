@@ -473,3 +473,269 @@ func TestWatcherHotReloadAndInvalidRejection(t *testing.T) {
 		t.Errorf("expected warning log for invalid reload, got logs:\n%s", logBuf.String())
 	}
 }
+
+func TestUnknownKeyRejectionAndLegacyCompat(t *testing.T) {
+	t.Parallel()
+
+	// Legacy v3.5 top-level and gateway keys remain whitelisted and parse cleanly.
+	const legacyCompatYAML = `
+version: "3.5"
+gateway:
+  name: "legacy-ok"
+  vfs_mount_dir: "~/.mcp_gateway/vfs"
+  sqlite_db_path: ":memory:"
+  pin_tables: ["github_issues"]
+  pin_views: ["v_issues"]
+  semantic_match: true
+  default_rpc_timeout_sec: 12
+upstream_servers:
+  gh:
+    transport: stdio
+    mode: mock
+virtual_tables:
+  t1: {}
+precompiled_views:
+  v1: "SELECT 1"
+dag_actions:
+  a1: {}
+`
+	if _, err := Parse([]byte(legacyCompatYAML)); err != nil {
+		t.Fatalf("legacy v3.5 compat YAML should parse cleanly, got: %v", err)
+	}
+
+	// Unknown keys fail closed with clear error naming the offending key.
+	rejectCases := []struct {
+		name    string
+		yaml    string
+		wantKey string
+	}{
+		{
+			name: "policy deny_servers rejected",
+			yaml: `
+upstream_servers:
+  gh: { transport: stdio, mode: mock }
+policy:
+  deny_servers: ["gh"]
+`,
+			wantKey: "deny_servers",
+		},
+		{
+			name: "policy deny_tools rejected",
+			yaml: `
+upstream_servers:
+  gh: { transport: stdio, mode: mock }
+policy:
+  deny_tools: ["delete_repo"]
+`,
+			wantKey: "deny_tools",
+		},
+		{
+			name: "policy read_only_servers rejected",
+			yaml: `
+upstream_servers:
+  gh: { transport: stdio, mode: mock }
+policy:
+  read_only_servers: ["gh"]
+`,
+			wantKey: "read_only_servers",
+		},
+		{
+			name: "upstream server typo rejected",
+			yaml: `
+upstream_servers:
+  gh:
+    transport: stdio
+    mode: mock
+    max_restart: 2
+`,
+			wantKey: "max_restart",
+		},
+		{
+			name: "upstream auth unknown key rejected",
+			yaml: `
+upstream_servers:
+  remote:
+    transport: http
+    mode: mock
+    auth:
+      type: bearer
+      bearer_token: "oops"
+`,
+			wantKey: "bearer_token",
+		},
+		{
+			name: "gateway unknown key rejected",
+			yaml: `
+gateway:
+  name: "gw"
+  unknown_cap: 123
+upstream_servers:
+  gh: { transport: stdio, mode: mock }
+`,
+			wantKey: "unknown_cap",
+		},
+		{
+			name: "top-level unknown key rejected",
+			yaml: `
+polcy:
+  read_only: true
+upstream_servers:
+  gh: { transport: stdio, mode: mock }
+`,
+			wantKey: "polcy",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.yaml))
+			if err == nil {
+				t.Fatalf("expected error for unknown key %q, got nil", tc.wantKey)
+			}
+			if !strings.Contains(err.Error(), "unknown") || !strings.Contains(err.Error(), tc.wantKey) {
+				t.Errorf("error = %q, want unknown key %q mentioned", err.Error(), tc.wantKey)
+			}
+		})
+	}
+}
+
+func TestMaxRestartsZeroMutatingToolsAndResourceCaps(t *testing.T) {
+	t.Parallel()
+
+	const rawYAML = `
+version: "5.0"
+gateway:
+  name: "caps-test"
+  max_cache_entries: 2500
+  max_blob_dir_bytes: 104857600
+  max_telemetry_bytes: 10485760
+upstream_servers:
+  no_restart:
+    transport: stdio
+    mode: mock
+    max_restarts: 0
+    mutating_tools: ["get_and_reset", "status_reset"]
+  default_restart:
+    transport: stdio
+    mode: mock
+`
+	m, err := Parse([]byte(rawYAML))
+	if err != nil {
+		t.Fatalf("Parse failed: %v", err)
+	}
+
+	if m.Gateway.MaxCacheEntries != 2500 {
+		t.Errorf("MaxCacheEntries = %d, want 2500", m.Gateway.MaxCacheEntries)
+	}
+	if m.Gateway.MaxBlobDirBytes != 104857600 {
+		t.Errorf("MaxBlobDirBytes = %d, want 104857600", m.Gateway.MaxBlobDirBytes)
+	}
+	if m.Gateway.MaxTelemetryBytes != 10485760 {
+		t.Errorf("MaxTelemetryBytes = %d, want 10485760", m.Gateway.MaxTelemetryBytes)
+	}
+
+	nr := m.UpstreamServers["no_restart"]
+	if nr.MaxRestarts == nil || *nr.MaxRestarts != 0 {
+		t.Fatalf("no_restart.MaxRestarts = %v, want non-nil 0", nr.MaxRestarts)
+	}
+	if nr.EffectiveMaxRestarts() != 0 {
+		t.Errorf("no_restart.EffectiveMaxRestarts() = %d, want 0", nr.EffectiveMaxRestarts())
+	}
+	if !reflect.DeepEqual(nr.MutatingTools, []string{"get_and_reset", "status_reset"}) {
+		t.Errorf("MutatingTools = %v", nr.MutatingTools)
+	}
+
+	dr := m.UpstreamServers["default_restart"]
+	if dr.MaxRestarts != nil {
+		t.Errorf("default_restart.MaxRestarts = %v, want nil", dr.MaxRestarts)
+	}
+	if dr.EffectiveMaxRestarts() != DefaultMaxRestarts {
+		t.Errorf("default_restart.EffectiveMaxRestarts() = %d, want %d", dr.EffectiveMaxRestarts(), DefaultMaxRestarts)
+	}
+
+	// Save & Load round-trip must preserve explicit max_restarts: 0 and mutating_tools.
+	outPath := filepath.Join(t.TempDir(), "nested", "gateway_manifest.yaml")
+	if err := Save(outPath, m); err != nil {
+		t.Fatalf("Save failed: %v", err)
+	}
+
+	// Verify 0700 parent dir and 0600 file permissions.
+	dirInfo, err := os.Stat(filepath.Dir(outPath))
+	if err != nil {
+		t.Fatalf("stat parent dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Errorf("manifest parent dir perm = %04o, want 0700", perm)
+	}
+	fileInfo, err := os.Stat(outPath)
+	if err != nil {
+		t.Fatalf("stat manifest file: %v", err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("manifest file perm = %04o, want 0600", perm)
+	}
+
+	reloaded, err := Load(outPath)
+	if err != nil {
+		t.Fatalf("Load after Save failed: %v", err)
+	}
+	if got := reloaded.UpstreamServers["no_restart"].EffectiveMaxRestarts(); got != 0 {
+		t.Errorf("reloaded no_restart.EffectiveMaxRestarts() = %d, want 0", got)
+	}
+	if got := reloaded.UpstreamServers["default_restart"].EffectiveMaxRestarts(); got != DefaultMaxRestarts {
+		t.Errorf("reloaded default_restart.EffectiveMaxRestarts() = %d, want %d", got, DefaultMaxRestarts)
+	}
+	if !reflect.DeepEqual(reloaded.UpstreamServers["no_restart"].MutatingTools, []string{"get_and_reset", "status_reset"}) {
+		t.Errorf("reloaded MutatingTools = %v", reloaded.UpstreamServers["no_restart"].MutatingTools)
+	}
+
+	// Negative max_restarts and zero resource caps must be rejected.
+	for _, tc := range []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "negative max_restarts",
+			yaml: `
+upstream_servers:
+  gh: { transport: stdio, mode: mock, max_restarts: -1 }
+`,
+			wantErr: "max_restarts must be non-negative",
+		},
+		{
+			name: "zero max_cache_entries",
+			yaml: `
+gateway: { max_cache_entries: 0 }
+upstream_servers:
+  gh: { transport: stdio, mode: mock }
+`,
+			wantErr: "max_cache_entries must be positive",
+		},
+		{
+			name: "zero max_blob_dir_bytes",
+			yaml: `
+gateway: { max_blob_dir_bytes: 0 }
+upstream_servers:
+  gh: { transport: stdio, mode: mock }
+`,
+			wantErr: "max_blob_dir_bytes must be positive",
+		},
+		{
+			name: "zero max_telemetry_bytes",
+			yaml: `
+gateway: { max_telemetry_bytes: 0 }
+upstream_servers:
+  gh: { transport: stdio, mode: mock }
+`,
+			wantErr: "max_telemetry_bytes must be positive",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := Parse([]byte(tc.yaml))
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Parse(%s): got %v, want substring %q", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}

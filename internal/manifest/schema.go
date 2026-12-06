@@ -18,12 +18,15 @@ const (
 	DefaultDaemonSocket   = "~/.mcp_gateway/daemon.sock"
 	DefaultRPCTimeout     = 15 * time.Second
 	DefaultSandboxTimeout = 30 * time.Second
-	DefaultMaxOutputBytes = 16384
-	DefaultMaxBlobBytes   = 10 * 1024 * 1024 // 10 MiB
-	DefaultCacheTTL       = 300 * time.Second
-	DefaultIdleTimeout    = 5 * time.Minute
-	DefaultStartupTimeout = 15 * time.Second
-	DefaultMaxRestarts    = 3
+	DefaultMaxOutputBytes    = 16384
+	DefaultMaxBlobBytes      = 10 * 1024 * 1024 // 10 MiB
+	DefaultCacheTTL          = 300 * time.Second
+	DefaultIdleTimeout       = 5 * time.Minute
+	DefaultStartupTimeout    = 15 * time.Second
+	DefaultMaxRestarts       = 3
+	DefaultMaxCacheEntries   = 1000
+	DefaultMaxBlobDirBytes   = 256 << 20 // 256 MiB
+	DefaultMaxTelemetryBytes = 50 << 20  // 50 MiB
 )
 
 // Duration is a YAML-friendly wrapper around time.Duration.
@@ -117,13 +120,19 @@ type GatewayConfig struct {
 	MaxOutputBytes    int      `yaml:"max_output_bytes,omitempty"`
 	MaxBlobBytes      int64    `yaml:"max_blob_bytes,omitempty"`
 	DefaultCacheTTL   Duration `yaml:"default_cache_ttl,omitempty"`
+	MaxCacheEntries   int      `yaml:"max_cache_entries,omitempty"`
+	MaxBlobDirBytes   int64    `yaml:"max_blob_dir_bytes,omitempty"`
+	MaxTelemetryBytes int64    `yaml:"max_telemetry_bytes,omitempty"`
 
 	// Explicit presence tracking so 0/negative values in YAML are validated cleanly.
-	rpcTimeoutSet      bool
-	sandboxTimeoutSet  bool
-	maxOutputBytesSet  bool
-	maxBlobBytesSet    bool
-	defaultCacheTTLSet bool
+	rpcTimeoutSet        bool
+	sandboxTimeoutSet    bool
+	maxOutputBytesSet    bool
+	maxBlobBytesSet      bool
+	defaultCacheTTLSet   bool
+	maxCacheEntriesSet   bool
+	maxBlobDirBytesSet   bool
+	maxTelemetryBytesSet bool
 }
 
 // UnmarshalYAML decodes GatewayConfig, mapping legacy default_rpc_timeout_sec into
@@ -140,6 +149,9 @@ func (g *GatewayConfig) UnmarshalYAML(value *yaml.Node) error {
 		MaxOutputBytes       int      `yaml:"max_output_bytes,omitempty"`
 		MaxBlobBytes         int64    `yaml:"max_blob_bytes,omitempty"`
 		DefaultCacheTTL      Duration `yaml:"default_cache_ttl,omitempty"`
+		MaxCacheEntries      int      `yaml:"max_cache_entries,omitempty"`
+		MaxBlobDirBytes      int64    `yaml:"max_blob_dir_bytes,omitempty"`
+		MaxTelemetryBytes    int64    `yaml:"max_telemetry_bytes,omitempty"`
 	}
 	var aux rawGateway
 	if err := value.Decode(&aux); err != nil {
@@ -155,6 +167,9 @@ func (g *GatewayConfig) UnmarshalYAML(value *yaml.Node) error {
 	g.MaxOutputBytes = aux.MaxOutputBytes
 	g.MaxBlobBytes = aux.MaxBlobBytes
 	g.DefaultCacheTTL = aux.DefaultCacheTTL
+	g.MaxCacheEntries = aux.MaxCacheEntries
+	g.MaxBlobDirBytes = aux.MaxBlobDirBytes
+	g.MaxTelemetryBytes = aux.MaxTelemetryBytes
 
 	hasNewRPCTimeout := false
 	hasLegacyRPCTimeoutSec := false
@@ -175,6 +190,12 @@ func (g *GatewayConfig) UnmarshalYAML(value *yaml.Node) error {
 				g.maxBlobBytesSet = true
 			case "default_cache_ttl":
 				g.defaultCacheTTLSet = true
+			case "max_cache_entries":
+				g.maxCacheEntriesSet = true
+			case "max_blob_dir_bytes":
+				g.maxBlobDirBytesSet = true
+			case "max_telemetry_bytes":
+				g.maxTelemetryBytesSet = true
 			}
 		}
 	}
@@ -213,17 +234,17 @@ type UpstreamServer struct {
 	Auth           *AuthConfig       `yaml:"auth,omitempty"`             // HTTP/SSE auth block
 	IdleTimeout    Duration          `yaml:"idle_timeout,omitempty"`     // Reap idle stdio process after duration
 	StartupTimeout Duration          `yaml:"startup_timeout,omitempty"`  // Initialize handshake timeout
-	MaxRestarts    int               `yaml:"max_restarts,omitempty"`     // Crash restart cap
+	MaxRestarts    *int              `yaml:"max_restarts,omitempty"`     // Crash restart cap (nil = DefaultMaxRestarts, 0 = disable restarts)
 	CacheTTL       Duration          `yaml:"cache_ttl,omitempty"`        // Optional per-server read cache TTL override
 	ReadOnlyTools  []string          `yaml:"read_only_tools,omitempty"`  // Explicit read-only tool overrides
+	MutatingTools  []string          `yaml:"mutating_tools,omitempty"`   // Explicit mutating tool overrides (highest precedence)
 	DenyTools      []string          `yaml:"deny_tools,omitempty"`       // Explicitly forbidden tool names
 	Policy         string            `yaml:"policy,omitempty"`           // "" | "allow" | "deny" | "dry_run_only"
 
-	maxRestartsSet bool
-	cacheTTLSet    bool
+	cacheTTLSet bool
 }
 
-// UnmarshalYAML tracks explicitly set fields such as max_restarts and cache_ttl.
+// UnmarshalYAML tracks explicitly set fields such as cache_ttl.
 func (u *UpstreamServer) UnmarshalYAML(value *yaml.Node) error {
 	type rawUpstream UpstreamServer
 	var aux rawUpstream
@@ -233,15 +254,21 @@ func (u *UpstreamServer) UnmarshalYAML(value *yaml.Node) error {
 	*u = UpstreamServer(aux)
 	if value.Kind == yaml.MappingNode {
 		for i := 0; i+1 < len(value.Content); i += 2 {
-			switch value.Content[i].Value {
-			case "max_restarts":
-				u.maxRestartsSet = true
-			case "cache_ttl":
+			if value.Content[i].Value == "cache_ttl" {
 				u.cacheTTLSet = true
 			}
 		}
 	}
 	return nil
+}
+
+// EffectiveMaxRestarts returns the configured crash restart cap, honoring an
+// explicit 0 and falling back to DefaultMaxRestarts when unset.
+func (u *UpstreamServer) EffectiveMaxRestarts() int {
+	if u != nil && u.MaxRestarts != nil {
+		return *u.MaxRestarts
+	}
+	return DefaultMaxRestarts
 }
 
 // FullCommand returns the resolved binary path and argument slice combining v3.5 and v4.0/v5.0 styles.
@@ -312,6 +339,9 @@ func DefaultManifest() *Manifest {
 			MaxOutputBytes:    DefaultMaxOutputBytes,
 			MaxBlobBytes:      DefaultMaxBlobBytes,
 			DefaultCacheTTL:   Duration(DefaultCacheTTL),
+			MaxCacheEntries:   DefaultMaxCacheEntries,
+			MaxBlobDirBytes:   DefaultMaxBlobDirBytes,
+			MaxTelemetryBytes: DefaultMaxTelemetryBytes,
 		},
 		UpstreamServers: map[string]*UpstreamServer{
 			"github": {

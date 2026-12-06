@@ -76,14 +76,21 @@ type indexedDoc struct {
 	docLen   float64
 }
 
+type toolAnnotationMeta struct {
+	readOnlyHint    bool
+	destructiveHint bool
+}
+
 // Index is a thread-safe, zero-SQLite, pure-Go BM25 index of upstream MCP tools
 // and resources with PT-BR/EN diacritic stripping and TypeScript stub generation.
 type Index struct {
 	mu                sync.RWMutex
 	toolsByServer     map[string][]ToolEntry
-	toolLookup        map[string]map[string]ToolEntry // server -> normalized tool name -> ToolEntry
+	toolLookup        map[string]map[string]ToolEntry          // server -> normalized tool name -> ToolEntry
+	toolAnnotations   map[string]map[string]toolAnnotationMeta // server -> normalized tool name -> raw MCP annotations
 	resourcesByServer map[string][]ResourceEntry
-	readOnlyOverrides map[string]map[string]struct{} // server -> normalized tool name -> override
+	readOnlyOverrides map[string]map[string]struct{} // server -> normalized tool name -> force read-only
+	mutatingOverrides map[string]map[string]struct{} // server -> normalized tool name -> force mutating (highest priority)
 
 	docs   []indexedDoc
 	df     map[string]int
@@ -96,14 +103,58 @@ func New() *Index {
 	return &Index{
 		toolsByServer:     make(map[string][]ToolEntry),
 		toolLookup:        make(map[string]map[string]ToolEntry),
+		toolAnnotations:   make(map[string]map[string]toolAnnotationMeta),
 		resourcesByServer: make(map[string][]ResourceEntry),
 		readOnlyOverrides: make(map[string]map[string]struct{}),
+		mutatingOverrides: make(map[string]map[string]struct{}),
 		df:                make(map[string]int),
 	}
 }
 
-// ConfigureFromManifest applies per-server read_only_tools overrides from m
-// and re-classifies any already-indexed tools accordingly.
+func buildToolOverrideSet(server string, names []string) map[string]struct{} {
+	if len(names) == 0 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(names))
+	for _, t := range names {
+		norm := normalizeToolName(server, t)
+		if norm != "" {
+			set[strings.ToLower(norm)] = struct{}{}
+		}
+	}
+	if len(set) == 0 {
+		return nil
+	}
+	return set
+}
+
+func (idx *Index) reclassifyServerLocked(srvName string) {
+	entries, ok := idx.toolsByServer[srvName]
+	if !ok {
+		return
+	}
+	roOverrides := idx.readOnlyOverrides[srvName]
+	mutOverrides := idx.mutatingOverrides[srvName]
+	annMap := idx.toolAnnotations[srvName]
+	lookup := idx.toolLookup[srvName]
+	for i := range entries {
+		var meta toolAnnotationMeta
+		if annMap != nil {
+			meta = annMap[entries[i].Name]
+		}
+		ro, dest := classifyTool(entries[i].Name, meta, roOverrides, mutOverrides)
+		entries[i].ReadOnly = ro
+		entries[i].Destructive = dest
+		entries[i].TSStub = generateTSStub(entries[i])
+		if lookup != nil {
+			lookup[entries[i].Name] = entries[i]
+		}
+	}
+	idx.toolsByServer[srvName] = entries
+}
+
+// ConfigureFromManifest applies per-server read_only_tools and mutating_tools overrides
+// from m and cleanly re-classifies all already-indexed tools from scratch.
 func (idx *Index) ConfigureFromManifest(m *manifest.Manifest) {
 	if m == nil {
 		return
@@ -112,75 +163,59 @@ func (idx *Index) ConfigureFromManifest(m *manifest.Manifest) {
 	defer idx.mu.Unlock()
 
 	clear(idx.readOnlyOverrides)
+	clear(idx.mutatingOverrides)
 	for srvName, srv := range m.UpstreamServers {
-		if srv == nil || len(srv.ReadOnlyTools) == 0 {
+		if srv == nil {
 			continue
 		}
-		set := make(map[string]struct{}, len(srv.ReadOnlyTools))
-		for _, t := range srv.ReadOnlyTools {
-			norm := normalizeToolName(srvName, t)
-			if norm != "" {
-				set[strings.ToLower(norm)] = struct{}{}
-			}
-		}
-		if len(set) > 0 {
+		if set := buildToolOverrideSet(srvName, srv.ReadOnlyTools); set != nil {
 			idx.readOnlyOverrides[srvName] = set
+		}
+		if set := buildToolOverrideSet(srvName, srv.MutatingTools); set != nil {
+			idx.mutatingOverrides[srvName] = set
 		}
 	}
 
-	// Re-apply overrides on already-indexed tools.
-	for srvName, entries := range idx.toolsByServer {
-		overrides := idx.readOnlyOverrides[srvName]
-		lookup := idx.toolLookup[srvName]
-		for i := range entries {
-			if overrides != nil {
-				if _, ok := overrides[strings.ToLower(entries[i].Name)]; ok {
-					entries[i].ReadOnly = true
-					entries[i].TSStub = generateTSStub(entries[i])
-					if lookup != nil {
-						lookup[entries[i].Name] = entries[i]
-					}
-				}
-			}
-		}
-		idx.toolsByServer[srvName] = entries
+	// Re-classify all already-indexed tools from their original annotations + new overrides.
+	for srvName := range idx.toolsByServer {
+		idx.reclassifyServerLocked(srvName)
 	}
 	idx.dirty = true
 }
 
-// SetServerReadOnlyTools configures explicit read-only tool overrides for server.
+// SetServerReadOnlyTools configures explicit read-only tool overrides for server
+// and re-classifies its already-indexed tools from scratch.
 func (idx *Index) SetServerReadOnlyTools(server string, readOnlyTools []string) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	if len(readOnlyTools) == 0 {
-		delete(idx.readOnlyOverrides, server)
-	} else {
-		set := make(map[string]struct{}, len(readOnlyTools))
-		for _, t := range readOnlyTools {
-			norm := normalizeToolName(server, t)
-			if norm != "" {
-				set[strings.ToLower(norm)] = struct{}{}
-			}
-		}
+	if set := buildToolOverrideSet(server, readOnlyTools); set != nil {
 		idx.readOnlyOverrides[server] = set
+	} else {
+		delete(idx.readOnlyOverrides, server)
 	}
 
-	if entries, ok := idx.toolsByServer[server]; ok {
-		overrides := idx.readOnlyOverrides[server]
-		lookup := idx.toolLookup[server]
-		for i := range entries {
-			if overrides != nil {
-				if _, forced := overrides[strings.ToLower(entries[i].Name)]; forced {
-					entries[i].ReadOnly = true
-					entries[i].TSStub = generateTSStub(entries[i])
-					if lookup != nil {
-						lookup[entries[i].Name] = entries[i]
-					}
-				}
-			}
-		}
-		idx.toolsByServer[server] = entries
+	if _, ok := idx.toolsByServer[server]; ok {
+		idx.reclassifyServerLocked(server)
+		idx.dirty = true
+	}
+}
+
+// SetServerMutatingTools configures explicit mutating tool overrides for server
+// (highest priority, overriding annotations and heuristics) and re-classifies
+// its already-indexed tools from scratch.
+func (idx *Index) SetServerMutatingTools(server string, mutatingTools []string) {
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	if set := buildToolOverrideSet(server, mutatingTools); set != nil {
+		idx.mutatingOverrides[server] = set
+	} else {
+		delete(idx.mutatingOverrides, server)
+	}
+
+	if _, ok := idx.toolsByServer[server]; ok {
+		idx.reclassifyServerLocked(server)
 		idx.dirty = true
 	}
 }
@@ -191,9 +226,11 @@ func (idx *Index) UpsertServerTools(server string, tools []*mcp.Tool) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	overrides := idx.readOnlyOverrides[server]
+	roOverrides := idx.readOnlyOverrides[server]
+	mutOverrides := idx.mutatingOverrides[server]
 	entries := make([]ToolEntry, 0, len(tools))
 	lookup := make(map[string]ToolEntry, len(tools))
+	annMap := make(map[string]toolAnnotationMeta, len(tools))
 
 	for _, t := range tools {
 		if t == nil || strings.TrimSpace(t.Name) == "" {
@@ -201,7 +238,8 @@ func (idx *Index) UpsertServerTools(server string, tools []*mcp.Tool) {
 		}
 		name := normalizeToolName(server, t.Name)
 		schema := schemaToMap(t.InputSchema)
-		readOnly, destructive := classifyTool(name, t, overrides)
+		meta := extractToolAnnotationMeta(t)
+		readOnly, destructive := classifyTool(name, meta, roOverrides, mutOverrides)
 
 		entry := ToolEntry{
 			Server:      server,
@@ -216,6 +254,7 @@ func (idx *Index) UpsertServerTools(server string, tools []*mcp.Tool) {
 
 		entries = append(entries, entry)
 		lookup[name] = entry
+		annMap[name] = meta
 	}
 
 	sort.Slice(entries, func(i, j int) bool {
@@ -225,9 +264,11 @@ func (idx *Index) UpsertServerTools(server string, tools []*mcp.Tool) {
 	if len(entries) == 0 {
 		delete(idx.toolsByServer, server)
 		delete(idx.toolLookup, server)
+		delete(idx.toolAnnotations, server)
 	} else {
 		idx.toolsByServer[server] = entries
 		idx.toolLookup[server] = lookup
+		idx.toolAnnotations[server] = annMap
 	}
 	idx.dirty = true
 }
@@ -277,6 +318,7 @@ func (idx *Index) RemoveServer(server string) {
 
 	delete(idx.toolsByServer, server)
 	delete(idx.toolLookup, server)
+	delete(idx.toolAnnotations, server)
 	delete(idx.resourcesByServer, server)
 	idx.dirty = true
 }
@@ -689,19 +731,19 @@ func BuildExecuteDescription() string {
 
 var (
 	readPrefixes = []string{
-		"list_", "get_", "search_", "query_", "describe_", "audit_",
-		"read_", "fetch_", "find_", "show_", "inspect_", "look",
-		"status", "doctor", "info", "count_", "check_", "view_",
+		"list_", "get_", "search_", "describe_", "audit_",
+		"read_", "fetch_", "find_", "show_", "inspect_",
+		"ping_", "health_", "count_", "check_", "view_",
 	}
 	readExactNames = map[string]bool{
-		"list": true, "get": true, "search": true, "query": true,
+		"list": true, "get": true, "search": true,
 		"describe": true, "audit": true, "read": true, "fetch": true,
 		"find": true, "show": true, "inspect": true, "lookup": true,
-		"status": true, "doctor": true, "info": true, "health": true,
-		"ping": true, "whoami": true,
+		"look": true, "status": true, "doctor": true, "info": true,
+		"health": true, "ping": true, "whoami": true,
 	}
 	readSuffixes = []string{
-		"_list", "_get", "_info", "_status", "_search", "_inspect", "_audit",
+		"_list", "_get", "_info", "_status", "_doctor", "_search", "_inspect", "_audit", "_health",
 	}
 	writePrefixes = []string{
 		"create_", "update_", "delete_", "remove_", "post_", "put_",
@@ -710,36 +752,99 @@ var (
 		"close_", "merge_", "assign_", "cancel_", "revoke_", "submit_",
 		"edit_", "apply_", "discard_",
 	}
+	mutatingVerbTokens = map[string]bool{
+		"create": true, "delete": true, "remove": true, "update": true,
+		"set": true, "put": true, "post": true, "write": true,
+		"reset": true, "clear": true, "drop": true, "run": true,
+		"exec": true, "execute": true, "apply": true, "import": true,
+		"export": true, "render": true, "send": true, "trim": true,
+		"merge": true, "add": true, "edit": true, "modify": true,
+		"kill": true, "stop": true, "start": true, "restart": true,
+		"promote": true, "drain": true,
+	}
 )
 
-func classifyTool(normName string, tool *mcp.Tool, overrides map[string]struct{}) (readOnly, destructive bool) {
-	if tool != nil && tool.Annotations != nil && tool.Annotations.DestructiveHint != nil && *tool.Annotations.DestructiveHint {
-		destructive = true
+func extractToolAnnotationMeta(tool *mcp.Tool) toolAnnotationMeta {
+	if tool == nil || tool.Annotations == nil {
+		return toolAnnotationMeta{}
+	}
+	return toolAnnotationMeta{
+		readOnlyHint:    tool.Annotations.ReadOnlyHint,
+		destructiveHint: tool.Annotations.DestructiveHint != nil && *tool.Annotations.DestructiveHint,
+	}
+}
+
+func extractToolNameTokens(raw string) []string {
+	var tokens []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			tokens = append(tokens, cur.String())
+			cur.Reset()
+		}
+	}
+	var prevLower bool
+	for _, r := range raw {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			isUpper := unicode.IsUpper(r)
+			if isUpper && prevLower {
+				flush()
+			}
+			lr := unicode.ToLower(r)
+			cur.WriteRune(lr)
+			prevLower = !isUpper && unicode.IsLetter(r)
+		} else {
+			flush()
+			prevLower = false
+		}
+	}
+	flush()
+	return tokens
+}
+
+func classifyTool(normName string, meta toolAnnotationMeta, readOnlyOverrides, mutatingOverrides map[string]struct{}) (readOnly, destructive bool) {
+	destructive = meta.destructiveHint
+	lowerName := strings.ToLower(normName)
+
+	// Highest priority: explicit mutating_tools override forces ReadOnly = false.
+	if mutatingOverrides != nil {
+		if _, ok := mutatingOverrides[lowerName]; ok {
+			return false, destructive
+		}
 	}
 
-	if overrides != nil {
-		if _, ok := overrides[strings.ToLower(normName)]; ok {
+	if readOnlyOverrides != nil {
+		if _, ok := readOnlyOverrides[lowerName]; ok {
 			return true, destructive
 		}
 	}
 
-	if tool != nil && tool.Annotations != nil {
-		if tool.Annotations.ReadOnlyHint {
-			return true, destructive
-		}
-		if destructive {
-			return false, true
+	if meta.readOnlyHint {
+		return true, destructive
+	}
+	if destructive {
+		return false, true
+	}
+
+	rawBase := normName
+	if idx := strings.LastIndex(rawBase, "/"); idx >= 0 {
+		rawBase = rawBase[idx+1:]
+	}
+	if idx := strings.LastIndex(rawBase, ":"); idx >= 0 {
+		rawBase = rawBase[idx+1:]
+	}
+
+	tokens := extractToolNameTokens(rawBase)
+	if len(tokens) == 0 {
+		return false, destructive
+	}
+	for _, tok := range tokens {
+		if mutatingVerbTokens[tok] {
+			return false, destructive
 		}
 	}
 
-	base := strings.ToLower(strings.ReplaceAll(normName, "-", "_"))
-	if idx := strings.LastIndex(base, "/"); idx >= 0 {
-		base = base[idx+1:]
-	}
-	if idx := strings.LastIndex(base, ":"); idx >= 0 {
-		base = base[idx+1:]
-	}
-
+	base := strings.Join(tokens, "_")
 	for _, wp := range writePrefixes {
 		if strings.HasPrefix(base, wp) {
 			return false, destructive

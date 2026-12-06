@@ -231,3 +231,144 @@ func TestIndexConcurrentUpsertAndSearchRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestTightenedReadOnlyHeuristics(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		wantReadOnly bool
+	}{
+		// Must be mutating (tightened heuristics)
+		{"status_reset", false},
+		{"info_update", false},
+		{"query_db", false},
+		{"query-db", false},
+		{"query", false},
+		{"status_foo", false},
+		{"doctor_fix", false},
+		{"look_around", false},
+		{"get_and_delete", false},
+		{"list_and_export", false},
+		{"read_write_file", false},
+		{"ping_restart", false},
+		{"health_drain", false},
+		{"statusReset", false},
+		{"get_scene_render", false},
+		// Must be read-only
+		{"list_operations", true},
+		{"get_scene_info", true},
+		{"status", true},
+		{"server_status", true},
+		{"doctor", true},
+		{"env_doctor", true},
+		{"info", true},
+		{"look", true},
+		{"ping", true},
+		{"ping_upstream", true},
+		{"health", true},
+		{"health_check", true},
+		{"search_issues", true},
+		{"describe_table", true},
+		{"audit_logs", true},
+		{"read_file", true},
+		{"fetch_metrics", true},
+		{"find_users", true},
+		{"show_config", true},
+		{"inspect_pod", true},
+	}
+
+	tools := make([]*mcp.Tool, 0, len(cases))
+	for _, tc := range cases {
+		tools = append(tools, &mcp.Tool{Name: tc.name, Description: "test tool " + tc.name})
+	}
+
+	idx := New()
+	idx.UpsertServerTools("svc", tools)
+
+	for _, tc := range cases {
+		entry, ok := idx.GetTool("svc", tc.name)
+		if !ok {
+			t.Fatalf("tool %q not found in index", tc.name)
+		}
+		if entry.ReadOnly != tc.wantReadOnly {
+			t.Errorf("tool %q: ReadOnly = %v, want %v (stub: %s)", tc.name, entry.ReadOnly, tc.wantReadOnly, entry.TSStub)
+		}
+	}
+}
+
+func TestMutatingToolsOverrideAndHotReloadRevert(t *testing.T) {
+	t.Parallel()
+
+	idx := New()
+	idx.UpsertServerTools("db", []*mcp.Tool{
+		{
+			Name:        "annotated_reader",
+			Description: "Claims ReadOnlyHint=true but actually mutates.",
+			Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true},
+		},
+		{
+			Name:        "list_items",
+			Description: "Heuristic read-only tool.",
+		},
+		{
+			Name:        "custom_probe",
+			Description: "Neutral name; mutating unless listed in read_only_tools.",
+		},
+	})
+
+	// Initial state: annotated_reader & list_items are read-only; custom_probe is mutating.
+	if e, _ := idx.GetTool("db", "annotated_reader"); !e.ReadOnly {
+		t.Fatalf("expected annotated_reader initially read-only")
+	}
+	if e, _ := idx.GetTool("db", "list_items"); !e.ReadOnly {
+		t.Fatalf("expected list_items initially read-only")
+	}
+	if e, _ := idx.GetTool("db", "custom_probe"); e.ReadOnly {
+		t.Fatalf("expected custom_probe initially mutating")
+	}
+
+	// Reload 1: mark custom_probe read-only, force annotated_reader & list_items mutating.
+	idx.ConfigureFromManifest(&manifest.Manifest{
+		UpstreamServers: map[string]*manifest.UpstreamServer{
+			"db": {
+				ReadOnlyTools: []string{"custom_probe", "annotated_reader"},
+				MutatingTools: []string{"annotated_reader", "list_items"},
+			},
+		},
+	})
+
+	// MutatingTools has highest priority — overrides both ReadOnlyHint=true and ReadOnlyTools.
+	if e, _ := idx.GetTool("db", "annotated_reader"); e.ReadOnly || !strings.Contains(e.TSStub, "[mutating]") {
+		t.Fatalf("mutating_tools must override ReadOnlyHint=true & read_only_tools, got %+v", e)
+	}
+	if e, _ := idx.GetTool("db", "list_items"); e.ReadOnly || !strings.Contains(e.TSStub, "[mutating]") {
+		t.Fatalf("mutating_tools must override heuristic, got %+v", e)
+	}
+	if e, _ := idx.GetTool("db", "custom_probe"); !e.ReadOnly || !strings.Contains(e.TSStub, "[read-only]") {
+		t.Fatalf("read_only_tools must mark custom_probe read-only, got %+v", e)
+	}
+
+	// Reload 2: remove all overrides — every tool must cleanly revert to its base classification!
+	idx.ConfigureFromManifest(&manifest.Manifest{
+		UpstreamServers: map[string]*manifest.UpstreamServer{
+			"db": {},
+		},
+	})
+
+	if e, _ := idx.GetTool("db", "custom_probe"); e.ReadOnly || !strings.Contains(e.TSStub, "[mutating]") {
+		t.Fatalf("hot-reload failed to revert custom_probe back to mutating: %+v", e)
+	}
+	if e, _ := idx.GetTool("db", "annotated_reader"); !e.ReadOnly || !strings.Contains(e.TSStub, "[read-only]") {
+		t.Fatalf("hot-reload failed to restore annotated_reader ReadOnlyHint=true: %+v", e)
+	}
+	if e, _ := idx.GetTool("db", "list_items"); !e.ReadOnly || !strings.Contains(e.TSStub, "[read-only]") {
+		t.Fatalf("hot-reload failed to restore list_items heuristic read-only: %+v", e)
+	}
+
+	// Verify BM25 Search hits reflect the updated classification after reload.
+	hits := idx.Search("custom_probe", "db", 5)
+	if len(hits) == 0 || hits[0].ReadOnly {
+		t.Fatalf("expected Search hit for custom_probe to reflect reverted ReadOnly=false, got %+v", hits)
+	}
+}

@@ -1,6 +1,6 @@
 [tasks.build]
 description = "Build the mcpgw binary into ./bin/mcpgw"
-run = "mkdir -p bin && go build -trimpath -o bin/mcpgw ./cmd/mcpgw"
+run = 'mkdir -p bin && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/mcpgw ./cmd/mcpgw'
 
 [tasks.test]
 description = "Run all unit tests"
@@ -20,4 +20,4 @@ run = "go vet ./..."
 
 [tasks.install]
 description = "Install mcpgw into GOBIN / GOPATH/bin"
-run = "go install -trimpath ./cmd/mcpgw"
+run = 'CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" ./cmd/mcpgw'

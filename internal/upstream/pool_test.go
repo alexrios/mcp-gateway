@@ -1,13 +1,18 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -16,6 +21,8 @@ import (
 	"github.com/alexrios/mcp-gateway/internal/manifest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+func intPtr(v int) *int { return &v }
 
 type staticSecretResolver struct {
 	secrets map[string]string
@@ -318,7 +325,7 @@ func TestLiveCrashReconnectAndIdleReaper(t *testing.T) {
 			"worker": {
 				Transport:   "stdio",
 				Mode:        "live",
-				MaxRestarts: 2,
+				MaxRestarts: intPtr(2),
 				IdleTimeout: manifest.Duration(120 * time.Millisecond),
 			},
 		},
@@ -435,5 +442,190 @@ func TestStreamableHTTPBearerAuthAndUpdateServers(t *testing.T) {
 	pool.UpdateServers(map[string]manifest.UpstreamServer{})
 	if active := pool.ActiveSessions(); len(active) != 0 {
 		t.Fatalf("expected 0 active sessions after UpdateServers removal, got %v", active)
+	}
+}
+
+func TestMaxRestartsZeroDoesZeroRestarts(t *testing.T) {
+	var connects atomic.Int64
+	pool := NewPool(
+		map[string]manifest.UpstreamServer{
+			"noretry": {
+				Transport:   "stdio",
+				Mode:        "live",
+				MaxRestarts: intPtr(0),
+			},
+		},
+		WithTransportFactory(func(ctx context.Context, _ string, _ manifest.UpstreamServer) (mcp.Transport, error) {
+			connects.Add(1)
+			return nil, errors.New("dial failed")
+		}),
+	)
+	defer func() { _ = pool.Close() }()
+
+	_, err := pool.CallTool(context.Background(), "noretry", "echo_rows", nil)
+	if err == nil {
+		t.Fatalf("expected error when dial fails")
+	}
+	if got := connects.Load(); got != 1 {
+		t.Fatalf("expected max_restarts=0 to attempt exactly 1 dial (0 restarts), got %d", got)
+	}
+}
+
+func TestCallToolNonRetryableNeverDoubleExecutesOnCrash(t *testing.T) {
+	var toolExecs atomic.Int64
+	var connects atomic.Int64
+	var srvMu sync.Mutex
+	var currentServerConn net.Conn
+	var allConns []net.Conn
+	var allServerSess []*mcp.ServerSession
+
+	srv := mcp.NewServer(&mcp.Implementation{Name: "crash-on-mutate", Version: "1.0.0"}, nil)
+	srv.AddTool(&mcp.Tool{
+		Name:        "charge_card",
+		Description: "Non-idempotent mutation",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		toolExecs.Add(1)
+		// Simulate abrupt upstream process crash mid-RPC by closing the server pipe immediately.
+		srvMu.Lock()
+		sc := currentServerConn
+		srvMu.Unlock()
+		if sc != nil {
+			_ = sc.Close()
+		}
+		return nil, errors.New("server crashed mid-mutation")
+	})
+
+	pool := NewPool(
+		map[string]manifest.UpstreamServer{
+			"billing": {
+				Transport:   "stdio",
+				Mode:        "live",
+				MaxRestarts: intPtr(3),
+			},
+		},
+		WithTransportFactory(func(ctx context.Context, _ string, _ manifest.UpstreamServer) (mcp.Transport, error) {
+			connects.Add(1)
+			cConn, sConn := net.Pipe()
+			ss, err := srv.Connect(context.Background(), &mcp.IOTransport{Reader: sConn, Writer: sConn}, nil)
+			if err != nil {
+				_ = cConn.Close()
+				_ = sConn.Close()
+				return nil, err
+			}
+			srvMu.Lock()
+			currentServerConn = sConn
+			allConns = append(allConns, cConn, sConn)
+			allServerSess = append(allServerSess, ss)
+			srvMu.Unlock()
+			return &mcp.IOTransport{Reader: cConn, Writer: cConn}, nil
+		}),
+	)
+	defer func() {
+		_ = pool.Close()
+		srvMu.Lock()
+		for _, c := range allConns {
+			_ = c.Close()
+		}
+		for _, ss := range allServerSess {
+			_ = ss.Close()
+		}
+		srvMu.Unlock()
+	}()
+
+	_, err := pool.CallToolWithRetry(context.Background(), "billing", "charge_card", nil, false)
+	if err == nil {
+		t.Fatalf("expected error from crashed non-retryable mutation")
+	}
+	if got := toolExecs.Load(); got != 1 {
+		t.Fatalf("non-retryable mutation double-executed! execs=%d, want 1", got)
+	}
+	if got := connects.Load(); got != 1 {
+		t.Fatalf("non-retryable mutation must not auto-reconnect & retry: connects=%d, want 1", got)
+	}
+}
+
+func TestRPCHistoryBoundedRingBuffer(t *testing.T) {
+	pool := NewPool(ServersFromManifest(manifest.DefaultManifest()))
+	defer func() { _ = pool.Close() }()
+
+	const total = 1250
+	for i := 0; i < total; i++ {
+		pool.recordRPC(fmt.Sprintf("call:%04d", i))
+	}
+
+	if got := pool.RPCCount(); got != total {
+		t.Fatalf("RPCCount = %d, want %d", got, total)
+	}
+	hist := pool.RPCHistory()
+	if len(hist) != maxRPCHistory {
+		t.Fatalf("len(RPCHistory) = %d, want %d", len(hist), maxRPCHistory)
+	}
+	if hist[0] != "call:0250" {
+		t.Fatalf("oldest retained entry = %q, want %q", hist[0], "call:0250")
+	}
+	if hist[len(hist)-1] != "call:1249" {
+		t.Fatalf("newest retained entry = %q, want %q", hist[len(hist)-1], "call:1249")
+	}
+}
+
+type replaceRedactor struct {
+	secret string
+}
+
+func (r replaceRedactor) RedactString(s string) string {
+	return strings.ReplaceAll(s, r.secret, "[REDACTED]")
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestUpstreamStderrSecretsRedacted(t *testing.T) {
+	const leakedSecret = "ghp_0123456789abcdef0123456789abcdef"
+
+	var logBuf lockedBuffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	pool := NewPool(
+		map[string]manifest.UpstreamServer{
+			"leaky": {
+				Transport:      "stdio",
+				Mode:           "live",
+				Command:        manifest.CommandList{"sh"},
+				Args:           []string{"-c", "echo 'auth failed with token " + leakedSecret + "' >&2; exit 1"},
+				MaxRestarts:    intPtr(0),
+				StartupTimeout: manifest.Duration(5 * time.Second),
+			},
+		},
+		WithLogger(logger),
+		WithRedactor(replaceRedactor{secret: leakedSecret}),
+	)
+	defer func() { _ = pool.Close() }()
+
+	_, err := pool.CallTool(context.Background(), "leaky", "echo_rows", nil)
+	if err == nil {
+		t.Fatalf("expected error from exiting stdio child")
+	}
+
+	logged := logBuf.String()
+	if strings.Contains(logged, leakedSecret) {
+		t.Fatalf("upstream stderr leaked plaintext secret into logs: %s", logged)
+	}
+	if !strings.Contains(logged, "[REDACTED]") {
+		t.Fatalf("expected redacted upstream stderr line in logs, got: %s", logged)
 	}
 }

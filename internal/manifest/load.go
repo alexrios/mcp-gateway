@@ -34,14 +34,156 @@ func Load(path string) (*Manifest, error) {
 	return m, nil
 }
 
+var (
+	allowedTopLevelKeys = map[string]struct{}{
+		"version":           {},
+		"gateway":           {},
+		"upstream_servers":  {},
+		"policy":            {},
+		"virtual_tables":    {}, // v3.5 legacy compat
+		"precompiled_views": {}, // v3.5 legacy compat
+		"dag_actions":       {}, // v3.5 legacy compat
+	}
+	allowedGatewayKeys = map[string]struct{}{
+		"name":                    {},
+		"blobs_dir":               {},
+		"telemetry_path":          {},
+		"daemon_socket":           {},
+		"default_rpc_timeout":     {},
+		"default_rpc_timeout_sec": {}, // v3.5 legacy compat
+		"sandbox_timeout":         {},
+		"max_output_bytes":        {},
+		"max_blob_bytes":          {},
+		"default_cache_ttl":       {},
+		"max_cache_entries":       {},
+		"max_blob_dir_bytes":      {},
+		"max_telemetry_bytes":     {},
+		"vfs_mount_dir":           {}, // v3.5 legacy compat
+		"sqlite_db_path":          {}, // v3.5 legacy compat
+		"pin_tables":              {}, // v3.5 legacy compat
+		"pin_views":               {}, // v3.5 legacy compat
+		"semantic_match":          {}, // v3.5 legacy compat
+	}
+	allowedPolicyKeys = map[string]struct{}{
+		"read_only":       {},
+		"default_action":  {},
+		"redact_patterns": {},
+	}
+	allowedUpstreamKeys = map[string]struct{}{
+		"transport":        {},
+		"mode":             {},
+		"command":          {},
+		"args":             {},
+		"url":              {},
+		"env":              {},
+		"headers":          {},
+		"bearer_token_env": {},
+		"auth":             {},
+		"idle_timeout":     {},
+		"startup_timeout":  {},
+		"max_restarts":     {},
+		"cache_ttl":        {},
+		"read_only_tools":  {},
+		"mutating_tools":   {},
+		"deny_tools":       {},
+		"policy":           {},
+	}
+	allowedAuthKeys = map[string]struct{}{
+		"type":          {},
+		"token":         {},
+		"token_env":     {},
+		"client_id":     {},
+		"client_secret": {},
+		"token_url":     {},
+		"scopes":        {},
+	}
+)
+
+func resolveAlias(n *yaml.Node) *yaml.Node {
+	for n != nil && n.Kind == yaml.AliasNode && n.Alias != nil {
+		n = n.Alias
+	}
+	return n
+}
+
+func validateMappingKeys(section string, node *yaml.Node, allowed map[string]struct{}, errs *[]error) {
+	node = resolveAlias(node)
+	if node == nil || node.Kind != yaml.MappingNode {
+		return
+	}
+	for i := 0; i+1 < len(node.Content); i += 2 {
+		k := node.Content[i].Value
+		if _, ok := allowed[k]; !ok {
+			*errs = append(*errs, fmt.Errorf("%s: unknown key %q", section, k))
+		}
+	}
+}
+
+func validateUnknownKeys(doc *yaml.Node) error {
+	if doc == nil || doc.Kind == 0 {
+		return nil
+	}
+	root := doc
+	if root.Kind == yaml.DocumentNode {
+		if len(root.Content) == 0 {
+			return nil
+		}
+		root = root.Content[0]
+	}
+	root = resolveAlias(root)
+	if root == nil || root.Kind != yaml.MappingNode {
+		return nil
+	}
+
+	var errs []error
+	validateMappingKeys("manifest", root, allowedTopLevelKeys, &errs)
+
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		key := root.Content[i].Value
+		val := resolveAlias(root.Content[i+1])
+		switch key {
+		case "gateway":
+			validateMappingKeys("gateway", val, allowedGatewayKeys, &errs)
+		case "policy":
+			validateMappingKeys("policy", val, allowedPolicyKeys, &errs)
+		case "upstream_servers":
+			if val != nil && val.Kind == yaml.MappingNode {
+				for j := 0; j+1 < len(val.Content); j += 2 {
+					srvName := val.Content[j].Value
+					srvNode := resolveAlias(val.Content[j+1])
+					section := "upstream_servers." + srvName
+					validateMappingKeys(section, srvNode, allowedUpstreamKeys, &errs)
+					if srvNode != nil && srvNode.Kind == yaml.MappingNode {
+						for k := 0; k+1 < len(srvNode.Content); k += 2 {
+							if srvNode.Content[k].Value == "auth" {
+								validateMappingKeys(section+".auth", srvNode.Content[k+1], allowedAuthKeys, &errs)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // Parse decodes YAML bytes into a Manifest, applies safe defaults for omitted fields,
-// and validates all identifiers, transport settings, policies, and bounds.
+// and validates all identifiers, transport settings, policies, unknown keys, and bounds.
 // Legacy v3.5/v4.0 SQL keys are silently ignored for seamless backward compatibility.
 // Secret placeholders (${ENV}, secret://...) are preserved untouched.
 func Parse(data []byte) (*Manifest, error) {
-	var m Manifest
-	if err := yaml.Unmarshal(data, &m); err != nil {
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, fmt.Errorf("yaml decode: %w", err)
+	}
+	if err := validateUnknownKeys(&doc); err != nil {
+		return nil, err
+	}
+	var m Manifest
+	if doc.Kind != 0 {
+		if err := doc.Decode(&m); err != nil {
+			return nil, fmt.Errorf("yaml decode: %w", err)
+		}
 	}
 	m.ApplyDefaults()
 	if err := m.Validate(); err != nil {
@@ -72,13 +214,8 @@ func Save(path string, m *Manifest) error {
 	}
 
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create manifest directory %q: %w", dir, err)
-	}
-
-	mode := os.FileMode(0o644)
-	if info, err := os.Stat(path); err == nil {
-		mode = info.Mode().Perm()
 	}
 
 	tmp, err := os.CreateTemp(dir, ".mcpgw-manifest-*.tmp")
@@ -97,7 +234,7 @@ func Save(path string, m *Manifest) error {
 		_ = tmp.Close()
 		return fmt.Errorf("write temp manifest: %w", err)
 	}
-	if err := tmp.Chmod(mode); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("chmod temp manifest: %w", err)
 	}
@@ -144,6 +281,15 @@ func (m *Manifest) ApplyDefaults() {
 	if !m.Gateway.defaultCacheTTLSet && m.Gateway.DefaultCacheTTL == 0 {
 		m.Gateway.DefaultCacheTTL = Duration(DefaultCacheTTL)
 	}
+	if !m.Gateway.maxCacheEntriesSet && m.Gateway.MaxCacheEntries == 0 {
+		m.Gateway.MaxCacheEntries = DefaultMaxCacheEntries
+	}
+	if !m.Gateway.maxBlobDirBytesSet && m.Gateway.MaxBlobDirBytes == 0 {
+		m.Gateway.MaxBlobDirBytes = DefaultMaxBlobDirBytes
+	}
+	if !m.Gateway.maxTelemetryBytesSet && m.Gateway.MaxTelemetryBytes == 0 {
+		m.Gateway.MaxTelemetryBytes = DefaultMaxTelemetryBytes
+	}
 
 	if m.UpstreamServers == nil {
 		m.UpstreamServers = make(map[string]*UpstreamServer)
@@ -167,9 +313,6 @@ func (m *Manifest) ApplyDefaults() {
 		}
 		if srv.StartupTimeout == 0 {
 			srv.StartupTimeout = Duration(DefaultStartupTimeout)
-		}
-		if !srv.maxRestartsSet && srv.MaxRestarts == 0 {
-			srv.MaxRestarts = DefaultMaxRestarts
 		}
 	}
 
@@ -196,6 +339,15 @@ func (m *Manifest) Validate() error {
 	}
 	if m.Gateway.DefaultCacheTTL.Duration() < 0 {
 		errs = append(errs, errors.New("gateway.default_cache_ttl must be non-negative"))
+	}
+	if m.Gateway.MaxCacheEntries <= 0 {
+		errs = append(errs, errors.New("gateway.max_cache_entries must be positive"))
+	}
+	if m.Gateway.MaxBlobDirBytes <= 0 {
+		errs = append(errs, errors.New("gateway.max_blob_dir_bytes must be positive"))
+	}
+	if m.Gateway.MaxTelemetryBytes <= 0 {
+		errs = append(errs, errors.New("gateway.max_telemetry_bytes must be positive"))
 	}
 
 	for name, srv := range m.UpstreamServers {
@@ -229,7 +381,7 @@ func (m *Manifest) Validate() error {
 		if srv.StartupTimeout.Duration() <= 0 {
 			errs = append(errs, fmt.Errorf("upstream_servers.%s: startup_timeout must be positive", name))
 		}
-		if srv.MaxRestarts < 0 {
+		if srv.MaxRestarts != nil && *srv.MaxRestarts < 0 {
 			errs = append(errs, fmt.Errorf("upstream_servers.%s: max_restarts must be non-negative", name))
 		}
 		if srv.CacheTTL.Duration() < 0 {

@@ -24,6 +24,7 @@ const (
 	defaultParallelConcurrency = 8
 	maxParallelConcurrency     = 16
 	maxCapturedLogLines        = 200
+	maxSandboxCallStackSize    = 256
 )
 
 var (
@@ -51,6 +52,12 @@ var stmtLeadingKeywords = []string{
 	"switch ", "switch(", "try ", "try{", "throw ", "return ", "return;",
 }
 
+// ExecuteWithReadOnly runs Execute with an optional per-call read-only enforcement override.
+func (g *Gateway) ExecuteWithReadOnly(ctx context.Context, req ExecuteRequest, forceReadOnly bool) (*ExecuteResult, error) {
+	req.ForceReadOnly = req.ForceReadOnly || forceReadOnly
+	return g.Execute(ctx, req)
+}
+
 // Execute runs a JavaScript program inside a fresh, isolated goja runtime with hard timeout,
 // dynamic mcp.<server>.<tool> proxies, race-free mcp.parallel(), SHA-256 blobs, resources,
 // isolated console logging, and automatic Context Firewall offloading.
@@ -68,8 +75,9 @@ func (g *Gateway) Execute(ctx context.Context, req ExecuteRequest) (*ExecuteResu
 
 	prog, compileErr := compileSandboxProgram(code)
 	if compileErr != nil {
-		g.recordTelemetry(ctx, "execute", elapsedMS(start), 0, 0, 0, compileErr)
-		return nil, fmt.Errorf("sandbox: compile javascript: %w", compileErr)
+		outErr := g.redactError(fmt.Errorf("sandbox: compile javascript: %w", compileErr))
+		g.recordTelemetry(ctx, "execute", elapsedMS(start), 0, 0, 0, outErr)
+		return nil, outErr
 	}
 
 	timeout := g.effectiveSandboxTimeout(req.TimeoutMS)
@@ -77,6 +85,7 @@ func (g *Gateway) Execute(ctx context.Context, req ExecuteRequest) (*ExecuteResu
 	defer cancel()
 
 	vm := goja.New()
+	vm.SetMaxCallStackSize(maxSandboxCallStackSize)
 	done := make(chan struct{})
 	defer close(done)
 
@@ -97,18 +106,20 @@ func (g *Gateway) Execute(ctx context.Context, req ExecuteRequest) (*ExecuteResu
 		vm:             vm,
 		ctx:            execCtx,
 		dryRun:         req.DryRun,
+		forceReadOnly:  req.ForceReadOnly,
 		serverProxies:  make(map[string]*goja.Object),
 		invalidatedSet: make(map[string]struct{}),
 	}
 
 	if err := rt.installGlobals(); err != nil {
-		g.recordTelemetry(ctx, "execute", elapsedMS(start), 0, 0, 0, err)
-		return nil, fmt.Errorf("sandbox: install globals: %w", err)
+		outErr := g.redactError(fmt.Errorf("sandbox: install globals: %w", err))
+		g.recordTelemetry(ctx, "execute", elapsedMS(start), 0, 0, 0, outErr)
+		return nil, outErr
 	}
 
 	val, runErr := vm.RunProgram(prog)
 	if runErr != nil {
-		outErr := formatRunError(execCtx, runErr, timeout)
+		outErr := g.redactError(formatRunError(execCtx, runErr, timeout))
 		g.recordTelemetry(ctx, "execute", elapsedMS(start),
 			int(rt.upstreamRPCs.Load()), int(rt.cacheHits.Load()), int(rt.blobOffloads.Load()), outErr)
 		return nil, outErr
@@ -120,12 +131,12 @@ func (g *Gateway) Execute(ctx context.Context, req ExecuteRequest) (*ExecuteResu
 			case goja.PromiseStateFulfilled:
 				val = promise.Result()
 			case goja.PromiseStateRejected:
-				rejErr := formatRunError(execCtx, extractPromiseRejection(promise.Result()), timeout)
+				rejErr := g.redactError(formatRunError(execCtx, extractPromiseRejection(promise.Result()), timeout))
 				g.recordTelemetry(ctx, "execute", elapsedMS(start),
 					int(rt.upstreamRPCs.Load()), int(rt.cacheHits.Load()), int(rt.blobOffloads.Load()), rejErr)
 				return nil, rejErr
 			case goja.PromiseStatePending:
-				pendErr := formatRunError(execCtx, errors.New("sandbox: unresolved pending promise"), timeout)
+				pendErr := g.redactError(formatRunError(execCtx, errors.New("sandbox: unresolved pending promise"), timeout))
 				g.recordTelemetry(ctx, "execute", elapsedMS(start),
 					int(rt.upstreamRPCs.Load()), int(rt.cacheHits.Load()), int(rt.blobOffloads.Load()), pendErr)
 				return nil, pendErr
@@ -136,7 +147,7 @@ func (g *Gateway) Execute(ctx context.Context, req ExecuteRequest) (*ExecuteResu
 	exported := exportJSValue(val)
 	rawJSON, err := json.Marshal(exported)
 	if err != nil {
-		wrapErr := fmt.Errorf("sandbox: marshal result to JSON: %w", err)
+		wrapErr := g.redactError(fmt.Errorf("sandbox: marshal result to JSON: %w", err))
 		g.recordTelemetry(ctx, "execute", elapsedMS(start),
 			int(rt.upstreamRPCs.Load()), int(rt.cacheHits.Load()), int(rt.blobOffloads.Load()), wrapErr)
 		return nil, wrapErr
@@ -149,7 +160,7 @@ func (g *Gateway) Execute(ctx context.Context, req ExecuteRequest) (*ExecuteResu
 	if len(rawJSON) > maxOutput {
 		ref, putErr := g.blobs.Put("application/json", rawJSON)
 		if putErr != nil {
-			wrapErr := fmt.Errorf("sandbox: offload oversized output (%d bytes): %w", len(rawJSON), putErr)
+			wrapErr := g.redactError(fmt.Errorf("sandbox: offload oversized output (%d bytes): %w", len(rawJSON), putErr))
 			g.recordTelemetry(ctx, "execute", elapsedMS(start),
 				int(rt.upstreamRPCs.Load()), int(rt.cacheHits.Load()), int(rt.blobOffloads.Load()), wrapErr)
 			return nil, wrapErr
@@ -256,6 +267,10 @@ func startsWithStatementKeyword(code string) bool {
 }
 
 func formatRunError(execCtx context.Context, runErr error, timeout time.Duration) error {
+	var stackErr *goja.StackOverflowError
+	if errors.As(runErr, &stackErr) {
+		return fmt.Errorf("sandbox: call stack size exceeded (max %d): %w", maxSandboxCallStackSize, stackErr)
+	}
 	var interrupted *goja.InterruptedError
 	if errors.As(runErr, &interrupted) {
 		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
@@ -304,10 +319,11 @@ func extractPromiseRejection(reason goja.Value) error {
 }
 
 type execRuntime struct {
-	gw     *Gateway
-	vm     *goja.Runtime
-	ctx    context.Context
-	dryRun bool
+	gw            *Gateway
+	vm            *goja.Runtime
+	ctx           context.Context
+	dryRun        bool
+	forceReadOnly bool
 
 	// Accessed only on the single goja thread.
 	serverProxies map[string]*goja.Object
@@ -339,7 +355,7 @@ func (rt *execRuntime) installGlobals() error {
 		relPath := strings.TrimSpace(call.Arguments[0].String())
 		data, _, err := rt.gw.blobs.Read(relPath)
 		if err != nil {
-			panic(rt.vm.NewGoError(err))
+			panic(rt.vm.NewGoError(rt.gw.redactError(err)))
 		}
 		return rt.vm.ToValue(string(data))
 	})
@@ -350,11 +366,11 @@ func (rt *execRuntime) installGlobals() error {
 		relPath := strings.TrimSpace(call.Arguments[0].String())
 		data, _, err := rt.gw.blobs.Read(relPath)
 		if err != nil {
-			panic(rt.vm.NewGoError(err))
+			panic(rt.vm.NewGoError(rt.gw.redactError(err)))
 		}
 		var parsed any
 		if err := json.Unmarshal(data, &parsed); err != nil {
-			panic(rt.vm.NewGoError(fmt.Errorf("blobs.readJSON(%q): %w", relPath, err)))
+			panic(rt.vm.NewGoError(rt.gw.redactError(fmt.Errorf("blobs.readJSON(%q): %w", relPath, err))))
 		}
 		return rt.vm.ToValue(parsed)
 	})
@@ -373,12 +389,12 @@ func (rt *execRuntime) installGlobals() error {
 		data, mimeType, err := rt.gw.pool.ReadResource(rt.ctx, server, uri)
 		rt.upstreamRPCs.Add(1)
 		if err != nil {
-			panic(rt.vm.NewGoError(err))
+			panic(rt.vm.NewGoError(rt.gw.redactError(err)))
 		}
 		if isBinaryMIME(mimeType, data) {
 			ref, putErr := rt.gw.blobs.Put(mimeType, data)
 			if putErr != nil {
-				panic(rt.vm.NewGoError(putErr))
+				panic(rt.vm.NewGoError(rt.gw.redactError(putErr)))
 			}
 			rt.blobOffloads.Add(1)
 			return rt.vm.ToValue(blobRefMap(ref))
@@ -713,15 +729,19 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 
 	srvCfg, m, pol, _, err := rt.gw.serverConfig(server)
 	if err != nil {
-		return nil, err
+		return nil, rt.gw.redactError(err)
 	}
+
+	// Explicit server call clears any cached SearchTools offline cooldown for this server.
+	rt.gw.clearOfflineCooldown(server)
 
 	// 1. Resolve tool read-only classification (lazily indexing server once via singleflight if unknown).
 	isReadOnly := rt.resolveToolReadOnly(ctx, server, tool, srvCfg)
 
-	// 2. Enforce policy authorization.
-	if err := pol.EvaluateTool(server, tool, isReadOnly, srvCfg, rt.gw.GlobalReadOnly(), rt.dryRun); err != nil {
-		return nil, err
+	// 2. Enforce policy authorization (honoring both global and per-session read-only enforcement).
+	effectiveReadOnly := rt.forceReadOnly || rt.gw.GlobalReadOnly()
+	if err := pol.EvaluateTool(server, tool, isReadOnly, srvCfg, effectiveReadOnly, rt.dryRun); err != nil {
+		return nil, rt.gw.redactError(err)
 	}
 
 	// 3. Dry-run interception for mutating tools (zero upstream RPCs).
@@ -742,22 +762,22 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 		}, nil
 	}
 
-	// 4. Read-only path: TTL + singleflight ResponseCache.
+	// 4. Read-only path: TTL + singleflight ResponseCache (safe to retry on crashed session reconnect).
 	if isReadOnly {
 		argsHash, hashErr := cache.CanonicalArgsKey(args)
 		if hashErr != nil {
-			return nil, hashErr
+			return nil, rt.gw.redactError(hashErr)
 		}
 		ttl := srvCfg.EffectiveCacheTTL(m.Gateway.DefaultCacheTTL.Duration())
 		val, hit, loadErr := rt.gw.cache.EnsureLoaded(ctx, server, tool, argsHash, ttl, func(fetchCtx context.Context) (any, error) {
-			res, callErr := rt.gw.pool.CallTool(fetchCtx, server, tool, args)
+			res, callErr := rt.gw.pool.CallToolWithRetry(fetchCtx, server, tool, args, true)
 			if callErr != nil {
 				return nil, callErr
 			}
 			return rt.unwrapCallToolResult(res)
 		})
 		if loadErr != nil {
-			return nil, loadErr
+			return nil, rt.gw.redactError(loadErr)
 		}
 		if hit {
 			rt.cacheHits.Add(1)
@@ -767,15 +787,15 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 		return val, nil
 	}
 
-	// 5. Mutating path: call upstream directly, then surgically invalidate ONLY this server's cache.
-	res, callErr := rt.gw.pool.CallTool(ctx, server, tool, args)
+	// 5. Mutating path: NEVER auto-retry after crash (retryable=false), then surgically invalidate ONLY this server's cache.
+	res, callErr := rt.gw.pool.CallToolWithRetry(ctx, server, tool, args, false)
 	rt.upstreamRPCs.Add(1)
 	if callErr != nil {
-		return nil, callErr
+		return nil, rt.gw.redactError(callErr)
 	}
 	unwrapped, unwrapErr := rt.unwrapCallToolResult(res)
 	if unwrapErr != nil {
-		return nil, unwrapErr
+		return nil, rt.gw.redactError(unwrapErr)
 	}
 
 	rt.gw.cache.InvalidateServer(server)
@@ -787,6 +807,10 @@ func (rt *execRuntime) execSingleTool(ctx context.Context, server, tool string, 
 }
 
 func (rt *execRuntime) resolveToolReadOnly(ctx context.Context, server, tool string, srvCfg manifest.UpstreamServer) bool {
+	// Highest priority: explicit mutating_tools override always forces readOnly=false.
+	if matchesToolOverride(server, tool, srvCfg.MutatingTools) {
+		return false
+	}
 	if entry, ok := rt.gw.index.GetTool(server, tool); ok {
 		return entry.ReadOnly
 	}
@@ -796,12 +820,31 @@ func (rt *execRuntime) resolveToolReadOnly(ctx context.Context, server, tool str
 		return entry.ReadOnly
 	}
 	// Check explicit read_only_tools override even for custom/unadvertised tools.
-	for _, ro := range srvCfg.ReadOnlyTools {
-		if strings.EqualFold(strings.TrimSpace(ro), strings.TrimSpace(tool)) {
+	if matchesToolOverride(server, tool, srvCfg.ReadOnlyTools) {
+		return true
+	}
+	// Conservative default: unknown tools are treated as mutating so policy protects them.
+	return false
+}
+
+func matchesToolOverride(server, tool string, overrides []string) bool {
+	norm := func(name string) string {
+		s := strings.TrimSpace(name)
+		prefix := server + "__"
+		if len(s) > len(prefix) && strings.EqualFold(s[:len(prefix)], prefix) {
+			s = s[len(prefix):]
+		}
+		return strings.ToLower(s)
+	}
+	target := norm(tool)
+	if target == "" {
+		return false
+	}
+	for _, entry := range overrides {
+		if norm(entry) == target {
 			return true
 		}
 	}
-	// Conservative default: unknown tools are treated as mutating so policy protects them.
 	return false
 }
 

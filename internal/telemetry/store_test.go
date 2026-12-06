@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
 	"path/filepath"
 	"sync"
 	"testing"
@@ -209,4 +210,130 @@ func TestStoreCloseAndCancelledContext(t *testing.T) {
 	if _, err := store.Summary(context.Background(), time.Time{}); !errors.Is(err, ErrStoreClosed) {
 		t.Fatalf("Summary after Close: got %v, want ErrStoreClosed", err)
 	}
+}
+
+func TestStorePermissionsAndRotation(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "secure-telemetry")
+	logPath := filepath.Join(dir, "telemetry.jsonl")
+	const maxBytes int64 = 512
+
+	store, err := OpenWithMaxBytes(logPath, maxBytes)
+	if err != nil {
+		t.Fatalf("OpenWithMaxBytes: %v", err)
+	}
+	defer store.Close()
+
+	// Verify 0700 parent dir and 0600 file permissions.
+	dirInfo, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("stat parent dir: %v", err)
+	}
+	if perm := dirInfo.Mode().Perm(); perm != 0o700 {
+		t.Errorf("telemetry dir perm = %04o, want 0700", perm)
+	}
+	fileInfo, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatalf("stat telemetry file: %v", err)
+	}
+	if perm := fileInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("telemetry file perm = %04o, want 0600", perm)
+	}
+
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// Write enough events to trigger multiple rotations (each JSON line ~160B, maxBytes = 512B).
+	for i := 1; i <= 15; i++ {
+		if err := store.Record(ctx, Event{
+			Timestamp:           now.Add(time.Duration(i) * time.Second),
+			Tool:                "execute",
+			WallMS:              float64(i),
+			UpstreamRPCs:        1,
+			ClassicSchemaTokens: 20000,
+			GatewaySchemaTokens: 300,
+		}); err != nil {
+			t.Fatalf("Record %d: %v", i, err)
+		}
+	}
+
+	// Verify rotated .1 backup exists, active file stays bounded <= maxBytes, and both are 0600.
+	backupInfo, err := os.Stat(logPath + ".1")
+	if err != nil {
+		t.Fatalf("expected rotated backup %s.1 to exist: %v", logPath, err)
+	}
+	if backupInfo.Size() == 0 || backupInfo.Size() > maxBytes {
+		t.Errorf("rotated backup size = %d, want in (0, %d]", backupInfo.Size(), maxBytes)
+	}
+	if perm := backupInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("rotated backup perm = %04o, want 0600", perm)
+	}
+
+	activeInfo, err := os.Stat(logPath)
+	if err != nil {
+		t.Fatalf("stat active telemetry file after rotation: %v", err)
+	}
+	if activeInfo.Size() == 0 || activeInfo.Size() > maxBytes {
+		t.Errorf("active file size after rotation = %d, want in (0, %d]", activeInfo.Size(), maxBytes)
+	}
+	if perm := activeInfo.Mode().Perm(); perm != 0o600 {
+		t.Errorf("active file perm after rotation = %04o, want 0600", perm)
+	}
+
+	// Summary reads across rotated backup + active file cleanly.
+	sum, err := store.Summary(ctx, time.Time{})
+	if err != nil {
+		t.Fatalf("Summary after rotation: %v", err)
+	}
+	if sum.TotalCalls == 0 || sum.TotalCalls > 15 {
+		t.Fatalf("unexpected TotalCalls after rotation: %d", sum.TotalCalls)
+	}
+}
+
+func TestStoreConcurrentRecordRotationAndSummaryRace(t *testing.T) {
+	t.Parallel()
+
+	logPath := filepath.Join(t.TempDir(), "race-rotate.jsonl")
+	store, err := OpenWithMaxBytes(logPath, 600)
+	if err != nil {
+		t.Fatalf("OpenWithMaxBytes: %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+
+	// Concurrent writers constantly triggering rotations while readers run Summary.
+	for w := range 6 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 25 {
+				if err := store.Record(ctx, Event{
+					Tool:                "execute",
+					WallMS:              float64(id*25 + i + 1),
+					UpstreamRPCs:        1,
+					ClassicSchemaTokens: 15000,
+					GatewaySchemaTokens: 300,
+				}); err != nil {
+					t.Errorf("writer %d Record %d: %v", id, i, err)
+					return
+				}
+			}
+		}(w)
+	}
+	for r := range 4 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 20 {
+				if _, err := store.Summary(ctx, time.Time{}); err != nil {
+					t.Errorf("reader %d Summary %d: %v", id, i, err)
+					return
+				}
+			}
+		}(r)
+	}
+	wg.Wait()
 }

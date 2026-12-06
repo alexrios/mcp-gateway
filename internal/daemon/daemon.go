@@ -40,6 +40,50 @@ const (
 // ErrAlreadyRunning is returned when another daemon instance already holds the exclusive lockfile.
 var ErrAlreadyRunning = errors.New("daemon: another instance is already running")
 
+// ErrInsecureHTTPBind is returned when HTTPListen targets a non-loopback address without a bearer token.
+var ErrInsecureHTTPBind = errors.New("daemon: refusing to bind HTTP on non-loopback address without bearer token")
+
+// ReadOnlySocketPath returns the companion read-only Unix domain socket path for sockPath
+// (e.g. ~/.mcp_gateway/daemon.sock -> ~/.mcp_gateway/daemon.ro.sock).
+func ReadOnlySocketPath(sockPath string) string {
+	p := strings.TrimSpace(sockPath)
+	if p == "" {
+		p = DefaultSocketPath
+	}
+	if strings.HasSuffix(p, ".ro.sock") {
+		return p
+	}
+	if strings.HasSuffix(p, ".sock") {
+		return strings.TrimSuffix(p, ".sock") + ".ro.sock"
+	}
+	return p + ".ro.sock"
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return false
+	}
+	host, _, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return false
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
+	}
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		host = host[:i]
+	}
+	if strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && (ip.Equal(net.IPv4(127, 0, 0, 1)) || ip.Equal(net.IPv6loopback)) {
+		return true
+	}
+	return false
+}
+
 // Config controls the shared local daemon's Unix domain socket and/or Streamable HTTP listeners.
 type Config struct {
 	// SocketPath enables the Unix domain socket MCP listener when non-empty.
@@ -58,17 +102,9 @@ type Config struct {
 	ShutdownGrace time.Duration
 }
 
-// HealthResponse is the JSON body served by GET /healthz.
+// HealthResponse is the minimal unauthenticated JSON body served by GET /healthz.
 type HealthResponse struct {
-	Status                 string           `json:"status"`
-	PID                    int              `json:"pid"`
-	UptimeSeconds          float64          `json:"uptime_seconds"`
-	SocketPath             string           `json:"socket_path,omitempty"`
-	HTTPAddr               string           `json:"http_addr,omitempty"`
-	ActiveClients          int64            `json:"active_clients"`
-	TotalConnections       int64            `json:"total_connections"`
-	ActiveUpstreamSessions []string         `json:"active_upstream_sessions"`
-	Cache                  cache.CacheStats `json:"cache"`
+	Status string `json:"status"`
 }
 
 // MetricsResponse is the JSON body served by GET /metrics.
@@ -98,11 +134,13 @@ type Daemon struct {
 	mu            sync.Mutex
 	started       bool
 	socketPath    string
+	roSocketPath  string
 	lockPath      string
 	pidPath       string
 	httpAddr      string
 	lockFile      *os.File
 	udsListener   net.Listener
+	roUDSListener net.Listener
 	httpListener  net.Listener
 	httpServer    *http.Server
 	httpMCPClean  func()
@@ -118,6 +156,9 @@ func New(gw *server.GatewayServer, cfg Config) (*Daemon, error) {
 	}
 	if strings.TrimSpace(cfg.SocketPath) == "" && strings.TrimSpace(cfg.HTTPListen) == "" {
 		return nil, errors.New("daemon: at least one of SocketPath or HTTPListen must be configured")
+	}
+	if strings.TrimSpace(cfg.HTTPListen) != "" && strings.TrimSpace(cfg.BearerToken) == "" && !isLoopbackListenAddr(cfg.HTTPListen) {
+		return nil, fmt.Errorf("%w: %q (bind to 127.0.0.1/localhost/::1 or set --bearer-token / MCPGW_BEARER_TOKEN)", ErrInsecureHTTPBind, cfg.HTTPListen)
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -204,9 +245,11 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 		d.mu.Lock()
 		cancel := d.runCancel
 		udsLn := d.udsListener
+		roUDSLn := d.roUDSListener
 		httpSrv := d.httpServer
 		httpClean := d.httpMCPClean
 		sockPath := d.socketPath
+		roSockPath := d.roSocketPath
 		pidPath := d.pidPath
 		lockFile := d.lockFile
 		d.mu.Unlock()
@@ -216,6 +259,11 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 		}
 		if udsLn != nil {
 			if err := udsLn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				errs = append(errs, err)
+			}
+		}
+		if roUDSLn != nil {
+			if err := roUDSLn.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 				errs = append(errs, err)
 			}
 		}
@@ -246,6 +294,11 @@ func (d *Daemon) Shutdown(ctx context.Context) error {
 				errs = append(errs, err)
 			}
 		}
+		if roSockPath != "" && roSockPath != sockPath {
+			if err := os.Remove(roSockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, err)
+			}
+		}
 		if pidPath != "" {
 			if err := os.Remove(pidPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				errs = append(errs, err)
@@ -268,6 +321,13 @@ func (d *Daemon) SocketPath() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.socketPath
+}
+
+// ReadOnlySocketPath returns the expanded companion read-only Unix domain socket path if UDS is enabled.
+func (d *Daemon) ReadOnlySocketPath() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.roSocketPath
 }
 
 // HTTPAddr returns the bound HTTP listener address (e.g. "127.0.0.1:7337") if HTTP is enabled.
@@ -345,7 +405,42 @@ func (d *Daemon) startUDS(runCtx context.Context) error {
 		return fmt.Errorf("daemon: chmod socket %q: %w", sockPath, err)
 	}
 
+	roSockPath := ReadOnlySocketPath(sockPath)
+	if roSockPath != sockPath {
+		if err := os.Remove(roSockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			_ = ln.Close()
+			_ = os.Remove(sockPath)
+			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+			_ = lockFile.Close()
+			return fmt.Errorf("daemon: remove stale read-only socket %q: %w", roSockPath, err)
+		}
+	}
+	var roLn net.Listener
+	if roSockPath != sockPath {
+		roLn, err = net.Listen("unix", roSockPath)
+		if err != nil {
+			_ = ln.Close()
+			_ = os.Remove(sockPath)
+			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+			_ = lockFile.Close()
+			return fmt.Errorf("daemon: listen read-only unix %q: %w", roSockPath, err)
+		}
+		if err := os.Chmod(roSockPath, 0o600); err != nil {
+			_ = roLn.Close()
+			_ = os.Remove(roSockPath)
+			_ = ln.Close()
+			_ = os.Remove(sockPath)
+			_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+			_ = lockFile.Close()
+			return fmt.Errorf("daemon: chmod read-only socket %q: %w", roSockPath, err)
+		}
+	}
+
 	if err := os.WriteFile(pidPath, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o600); err != nil {
+		if roLn != nil {
+			_ = roLn.Close()
+			_ = os.Remove(roSockPath)
+		}
 		_ = ln.Close()
 		_ = os.Remove(sockPath)
 		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
@@ -355,24 +450,34 @@ func (d *Daemon) startUDS(runCtx context.Context) error {
 
 	d.mu.Lock()
 	d.socketPath = sockPath
+	d.roSocketPath = roSockPath
 	d.lockPath = lockPath
 	d.pidPath = pidPath
 	d.lockFile = lockFile
 	d.udsListener = ln
+	d.roUDSListener = roLn
 	d.mu.Unlock()
 
-	d.logger.Info("mcpgw UDS daemon listening", "socket", sockPath, "pid", os.Getpid())
+	d.logger.Info("mcpgw UDS daemon listening", "socket", sockPath, "ro_socket", roSockPath, "pid", os.Getpid())
 
 	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
-		d.acceptUDSLoop(runCtx, ln)
+		d.acceptUDSLoop(runCtx, ln, false)
 	}()
+
+	if roLn != nil {
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			d.acceptUDSLoop(runCtx, roLn, true)
+		}()
+	}
 
 	return nil
 }
 
-func (d *Daemon) acceptUDSLoop(runCtx context.Context, ln net.Listener) {
+func (d *Daemon) acceptUDSLoop(runCtx context.Context, ln net.Listener, forceReadOnly bool) {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -386,12 +491,12 @@ func (d *Daemon) acceptUDSLoop(runCtx context.Context, ln net.Listener) {
 		d.wg.Add(1)
 		go func(c net.Conn) {
 			defer d.wg.Done()
-			d.handleUDSConn(runCtx, c)
+			d.handleUDSConn(runCtx, c, forceReadOnly)
 		}(conn)
 	}
 }
 
-func (d *Daemon) handleUDSConn(runCtx context.Context, conn net.Conn) {
+func (d *Daemon) handleUDSConn(runCtx context.Context, conn net.Conn, forceReadOnly bool) {
 	d.activeClients.Add(1)
 	connID := d.totalConnections.Add(1)
 	defer d.activeClients.Add(-1)
@@ -405,16 +510,21 @@ func (d *Daemon) handleUDSConn(runCtx context.Context, conn net.Conn) {
 	})
 	defer stopWatch()
 
-	err := d.gw.ServeTransport(runCtx, &mcp.IOTransport{
+	err := d.gw.ServeTransportWithOptions(runCtx, &mcp.IOTransport{
 		Reader: sc,
 		Writer: sc,
+	}, server.ServerOptions{
+		ForceReadOnly: forceReadOnly,
 	})
 	if err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
-		d.logger.Debug("uds client session ended", "conn_id", connID, "err", err)
+		d.logger.Debug("uds client session ended", "conn_id", connID, "read_only", forceReadOnly, "err", err)
 	}
 }
 
 func (d *Daemon) startHTTP(runCtx context.Context) error {
+	if strings.TrimSpace(d.cfg.BearerToken) == "" && !isLoopbackListenAddr(d.cfg.HTTPListen) {
+		return fmt.Errorf("%w: %q (bind to 127.0.0.1/localhost/::1 or set --bearer-token / MCPGW_BEARER_TOKEN)", ErrInsecureHTTPBind, d.cfg.HTTPListen)
+	}
 	ln, err := net.Listen("tcp", d.cfg.HTTPListen)
 	if err != nil {
 		return fmt.Errorf("daemon: listen http %q: %w", d.cfg.HTTPListen, err)
@@ -480,22 +590,7 @@ func (d *Daemon) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	gw := d.gw.Gateway()
-	resp := HealthResponse{
-		Status:                 "ok",
-		PID:                    os.Getpid(),
-		UptimeSeconds:          time.Since(d.startedAt).Seconds(),
-		SocketPath:             d.SocketPath(),
-		HTTPAddr:               d.HTTPAddr(),
-		ActiveClients:          d.activeClients.Load(),
-		TotalConnections:       d.totalConnections.Load(),
-		ActiveUpstreamSessions: gw.Pool().ActiveSessions(),
-		Cache:                  gw.Cache().Stats(),
-	}
-	if resp.ActiveUpstreamSessions == nil {
-		resp.ActiveUpstreamSessions = []string{}
-	}
-	writeJSON(w, http.StatusOK, resp)
+	writeJSON(w, http.StatusOK, HealthResponse{Status: "ok"})
 }
 
 func (d *Daemon) handleMetrics(w http.ResponseWriter, r *http.Request) {

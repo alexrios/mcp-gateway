@@ -888,8 +888,15 @@ func cloneUpstreamServer(src manifest.UpstreamServer) manifest.UpstreamServer {
 		}
 		dst.Auth = &authCp
 	}
+	if src.MaxRestarts != nil {
+		mr := *src.MaxRestarts
+		dst.MaxRestarts = &mr
+	}
 	if src.ReadOnlyTools != nil {
 		dst.ReadOnlyTools = append([]string(nil), src.ReadOnlyTools...)
+	}
+	if src.MutatingTools != nil {
+		dst.MutatingTools = append([]string(nil), src.MutatingTools...)
 	}
 	if src.DenyTools != nil {
 		dst.DenyTools = append([]string(nil), src.DenyTools...)
