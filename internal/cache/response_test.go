@@ -2,7 +2,13 @@ package cache
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"math"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -382,5 +388,376 @@ func TestResponseCacheMaxEntriesCapAndExpiredSweep(t *testing.T) {
 	}
 	if _, hit, _ := rc.EnsureLoaded(ctx, "s2", "t", h4, 30*time.Second, fetch("v4")); !hit {
 		t.Fatalf("expected fresh h4 to survive expired-entry sweep")
+	}
+}
+
+func TestCanonicalArgsKeyMatchesStdlibJSON(t *testing.T) {
+	t.Parallel()
+
+	// Empty hash must match sha256("{}") exactly.
+	wantEmptySum := sha256.Sum256([]byte("{}"))
+	wantEmptyHex := hex.EncodeToString(wantEmptySum[:])
+	gotEmpty, err := CanonicalArgsKey(nil)
+	if err != nil || gotEmpty != wantEmptyHex {
+		t.Fatalf("CanonicalArgsKey(nil) = (%q, %v), want (%q, nil)", gotEmpty, err, wantEmptyHex)
+	}
+
+	cases := []map[string]any{
+		{"a": 1, "b": "hello"},
+		{"z": map[string]any{"b": 2, "a": 1}, "a": []any{true, nil, 3.14, "<script>&</script>"}},
+		{"unicode": "Transcrição de áudio", "nested": map[string]any{"k2": "v2", "k1": "v1"}},
+	}
+	for i, args := range cases {
+		raw, err := json.Marshal(args)
+		if err != nil {
+			t.Fatalf("case %d stdlib marshal: %v", i, err)
+		}
+		sum := sha256.Sum256(raw)
+		want := hex.EncodeToString(sum[:])
+
+		got, err := CanonicalArgsKey(args)
+		if err != nil {
+			t.Fatalf("case %d CanonicalArgsKey: %v", i, err)
+		}
+		if got != want {
+			t.Fatalf("case %d hash mismatch: got %q, want %q", i, got, want)
+		}
+	}
+}
+
+func TestEnsureLoadedSharedZeroCloneAndTTLZero(t *testing.T) {
+	t.Parallel()
+
+	rc := NewResponseCache()
+	ctx := context.Background()
+	args := map[string]any{"repo": "core-platform", "limit": 10}
+
+	var fetches atomic.Int64
+	original := map[string]any{"items": []any{"a", "b"}, "count": 2}
+	fetcher := func(context.Context) (any, error) {
+		fetches.Add(1)
+		return original, nil
+	}
+
+	// Miss via EnsureLoadedShared returns cached value without cloning.
+	v1, hit1, err := rc.EnsureLoadedShared(ctx, "github", "list_issues", args, time.Minute, fetcher)
+	if err != nil || hit1 || fetches.Load() != 1 {
+		t.Fatalf("first EnsureLoadedShared: hit=%v fetches=%d err=%v", hit1, fetches.Load(), err)
+	}
+	// Hit via EnsureLoadedShared returns identical immutable value without fetching or cloning.
+	v2, hit2, err := rc.EnsureLoadedShared(ctx, "github", "list_issues", args, time.Minute, fetcher)
+	if err != nil || !hit2 || fetches.Load() != 1 {
+		t.Fatalf("second EnsureLoadedShared: hit=%v fetches=%d err=%v", hit2, fetches.Load(), err)
+	}
+	if fmt.Sprintf("%p", v1) != fmt.Sprintf("%p", original) || fmt.Sprintf("%p", v2) != fmt.Sprintf("%p", original) {
+		t.Fatalf("EnsureLoadedShared must return shared value without deep-cloning")
+	}
+
+	// EnsureLoaded with CanonicalArgsKey hits the exact same entry and returns an independent copy.
+	argsHash, err := CanonicalArgsKey(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v3, hit3, err := rc.EnsureLoaded(ctx, "github", "list_issues", argsHash, time.Minute, fetcher)
+	if err != nil || !hit3 || fetches.Load() != 1 {
+		t.Fatalf("EnsureLoaded interop hit: hit=%v fetches=%d err=%v", hit3, fetches.Load(), err)
+	}
+	if fmt.Sprintf("%p", v3) == fmt.Sprintf("%p", original) {
+		t.Fatalf("EnsureLoaded must still return a defensive copy")
+	}
+
+	// ttl <= 0 skips hashing and caching, returning fetcher result directly.
+	unhashable := map[string]any{"fn": func() {}}
+	vNoTTL, hitNoTTL, err := rc.EnsureLoadedShared(ctx, "github", "list_issues", unhashable, 0, func(context.Context) (any, error) {
+		return original, nil
+	})
+	if err != nil || hitNoTTL || fmt.Sprintf("%p", vNoTTL) != fmt.Sprintf("%p", original) {
+		t.Fatalf("EnsureLoadedShared(ttl=0) unexpected: hit=%v err=%v", hitNoTTL, err)
+	}
+}
+
+func TestCloneValueNilMapInSlice(t *testing.T) {
+	t.Parallel()
+
+	rc := NewResponseCache()
+	ctx := context.Background()
+	h, _ := CanonicalArgsKey(nil)
+
+	input := []map[string]any{
+		{"id": 1},
+		nil,
+		{"id": 2, "nested": map[string]any{"ok": true}},
+	}
+	v1, _, err := rc.EnsureLoaded(ctx, "srv", "tool", h, time.Minute, func(context.Context) (any, error) {
+		return input, nil
+	})
+	if err != nil {
+		t.Fatalf("EnsureLoaded with nil map in slice failed: %v", err)
+	}
+	s1 := v1.([]map[string]any)
+	if len(s1) != 3 || s1[0]["id"] != 1 || s1[1] != nil || s1[2]["id"] != 2 {
+		t.Fatalf("unexpected cloned slice: %#v", s1)
+	}
+	// Mutating returned slice element must not corrupt cached copy.
+	s1[0]["id"] = 999
+
+	v2, hit2, err := rc.EnsureLoaded(ctx, "srv", "tool", h, time.Minute, func(context.Context) (any, error) {
+		t.Fatal("unexpected refetch")
+		return nil, nil
+	})
+	if err != nil || !hit2 {
+		t.Fatalf("expected hit: hit=%v err=%v", hit2, err)
+	}
+	s2 := v2.([]map[string]any)
+	if s2[0]["id"] != 1 || s2[1] != nil {
+		t.Fatalf("cached slice corrupted: %#v", s2)
+	}
+}
+
+func TestSingleflightContextPoisoningPrevented(t *testing.T) {
+	t.Parallel()
+
+	rc := NewResponseCache()
+	h, _ := CanonicalArgsKey(map[string]any{"q": "shared"})
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var fetchCalls atomic.Int64
+
+	fetcher := func(fetchCtx context.Context) (any, error) {
+		fetchCalls.Add(1)
+		close(started)
+		select {
+		case <-release:
+			return map[string]any{"status": "ok"}, nil
+		case <-fetchCtx.Done():
+			return nil, fetchCtx.Err()
+		}
+	}
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	errChA := make(chan error, 1)
+	go func() {
+		_, _, err := rc.EnsureLoaded(ctxA, "github", "list_issues", h, time.Minute, fetcher)
+		errChA <- err
+	}()
+
+	<-started
+
+	// Caller B coalesces onto the same in-flight fetch with a healthy context.
+	ctxB, cancelB := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelB()
+	type resB struct {
+		val any
+		err error
+	}
+	resChB := make(chan resB, 1)
+	go func() {
+		val, _, err := rc.EnsureLoadedShared(ctxB, "github", "list_issues", map[string]any{"q": "shared"}, time.Minute, fetcher)
+		resChB <- resB{val: val, err: err}
+	}()
+
+	// Give Caller B a moment to join the singleflight, then cancel Caller A.
+	time.Sleep(15 * time.Millisecond)
+	cancelA()
+
+	// Caller A must return context.Canceled promptly BEFORE release is closed.
+	select {
+	case errA := <-errChA:
+		if !errors.Is(errA, context.Canceled) {
+			t.Fatalf("Caller A error = %v, want context.Canceled", errA)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("Caller A did not return promptly after cancellation")
+	}
+
+	// Unblock fetcher: Caller B must succeed without being poisoned by Caller A's cancellation!
+	close(release)
+	select {
+	case b := <-resChB:
+		if b.err != nil {
+			t.Fatalf("Caller B poisoned by Caller A cancellation: %v", b.err)
+		}
+		if b.val.(map[string]any)["status"] != "ok" {
+			t.Fatalf("unexpected Caller B value: %#v", b.val)
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("Caller B timed out")
+	}
+	if fetchCalls.Load() != 1 {
+		t.Fatalf("expected exactly 1 coalesced fetch, got %d", fetchCalls.Load())
+	}
+}
+
+func TestResponseCacheConcurrentMixedOperationsRace(t *testing.T) {
+	t.Parallel()
+
+	rc := NewResponseCache(WithMaxEntries(16))
+	ctx := context.Background()
+
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 50 {
+				srv := fmt.Sprintf("srv%d", (id+i)%4)
+				args := map[string]any{"k": (id*7 + i) % 24}
+				h, _ := CanonicalArgsKey(args)
+				if i%2 == 0 {
+					v, _, err := rc.EnsureLoaded(ctx, srv, "list", h, time.Minute, func(context.Context) (any, error) {
+						return map[string]any{"v": i}, nil
+					})
+					if err == nil {
+						v.(map[string]any)["mut"] = id
+					}
+				} else {
+					_, _, _ = rc.EnsureLoadedShared(ctx, srv, "list", args, time.Minute, func(context.Context) (any, error) {
+						return map[string]any{"v": i}, nil
+					})
+				}
+				if i%17 == 0 {
+					rc.InvalidateServer(srv)
+				}
+				if i%29 == 0 {
+					_ = rc.Stats()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestStackCanonicalDigestDifferentialParity(t *testing.T) {
+	t.Parallel()
+
+	cases := []map[string]any{
+		nil,
+		{},
+		{"repo": "core-platform"},
+		{"repo": "core-platform", "state": "open", "priority": "P0", "limit": 25},
+		{"z": true, "a": false, "m": nil, "n": int64(-9007199254740991)},
+		{"i32": int32(-42), "u": uint(77), "u64": uint64(18446744073709551615), "f": 3.141592653589793},
+		{"zero": 0.0, "negZero": math.Copysign(0, -1), "tiny": 1e-7, "huge": 1e22},
+		{"smallFloat": 1e-6, "justBelowSci": 1e20, "neg": -0.000125},
+		{"html": "<script>a&b</script>", "quote": `say "hi"`, "slash": `c:\tmp`, "ctrl": "line1\nline2\t\x01"},
+		{"uri": "skill://sre-playbooks/auth-service/SKILL.md", "channel": "#ops-prod"},
+		{"unicode": "Transcrição de áudio", "k": "v"},
+		{"k1": "v1", "k2": "v2", "k3": "v3", "k4": "v4", "k5": "v5"}, // >4 keys fallback
+		{"long": strings.Repeat("a", 300)},                          // >256B fallback
+		{"nested": map[string]any{"b": 2, "a": 1}, "arr": []any{1, "two", true}},
+	}
+
+	for i, args := range cases {
+		var raw []byte
+		var err error
+		if len(args) == 0 {
+			raw = []byte("{}")
+		} else {
+			raw, err = json.Marshal(args)
+			if err != nil {
+				t.Fatalf("case %d stdlib json.Marshal: %v", i, err)
+			}
+		}
+		wantDigest := sha256.Sum256(raw)
+		wantHex := hex.EncodeToString(wantDigest[:])
+
+		gotDigest, err := canonicalArgsDigest(args)
+		if err != nil {
+			t.Fatalf("case %d canonicalArgsDigest: %v", i, err)
+		}
+		if gotDigest != wantDigest {
+			t.Fatalf("case %d digest mismatch for %#v:\ngot:  %x\nwant: %x (json=%s)", i, args, gotDigest, wantDigest, raw)
+		}
+
+		gotHex, err := CanonicalArgsKey(args)
+		if err != nil {
+			t.Fatalf("case %d CanonicalArgsKey: %v", i, err)
+		}
+		if gotHex != wantHex {
+			t.Fatalf("case %d hex mismatch: got %q, want %q", i, gotHex, wantHex)
+		}
+	}
+
+	// Error cases (NaN, Inf, unmarshalable chan) must return errors rather than silently encoding.
+	for i, bad := range []map[string]any{
+		{"nan": math.NaN()},
+		{"inf": math.Inf(1)},
+		{"ch": make(chan int)},
+	} {
+		if _, err := canonicalArgsDigest(bad); err == nil {
+			t.Fatalf("bad case %d expected error, got nil", i)
+		}
+	}
+}
+
+func TestResponseCachePeekSharedStatsExpiryAndInterop(t *testing.T) {
+	t.Parallel()
+
+	var mu sync.Mutex
+	curTime := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return curTime
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		curTime = curTime.Add(d)
+		mu.Unlock()
+	}
+
+	rc := NewResponseCache(WithClock(clock))
+	ctx := context.Background()
+	args := map[string]any{"repo": "core-platform", "limit": 25}
+
+	// Cold miss via PeekShared must NOT increment Misses or Hits.
+	if v, ok := rc.PeekShared("github", "list_issues", args); ok || v != nil {
+		t.Fatalf("expected cold PeekShared miss, got (%v, %v)", v, ok)
+	}
+	if st := rc.Stats(); st.Hits != 0 || st.Misses != 0 {
+		t.Fatalf("PeekShared miss must not alter counters, got %+v", st)
+	}
+
+	// Unhashable args via PeekShared returns (nil, false) without incrementing Misses.
+	if v, ok := rc.PeekShared("github", "list_issues", map[string]any{"fn": func() {}}); ok || v != nil {
+		t.Fatalf("expected unhashable PeekShared miss, got (%v, %v)", v, ok)
+	}
+	if st := rc.Stats(); st.Hits != 0 || st.Misses != 0 {
+		t.Fatalf("unhashable PeekShared must not alter counters, got %+v", st)
+	}
+
+	// Populate via EnsureLoaded (using CanonicalArgsKey) and hit via PeekShared!
+	argsHash, err := CanonicalArgsKey(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := map[string]any{"items": []any{"i1", "i2"}}
+	_, hit1, err := rc.EnsureLoaded(ctx, "github", "list_issues", argsHash, 30*time.Second, func(context.Context) (any, error) {
+		return payload, nil
+	})
+	if err != nil || hit1 {
+		t.Fatalf("EnsureLoaded seed: hit=%v err=%v", hit1, err)
+	}
+
+	// PeekShared hits the exact same entry populated by EnsureLoaded without cloning, incrementing Hits.
+	peeked, ok := rc.PeekShared("github", "list_issues", args)
+	if !ok {
+		t.Fatalf("expected PeekShared hit for EnsureLoaded-populated key")
+	}
+	if fmt.Sprintf("%p", peeked) != fmt.Sprintf("%p", payload) {
+		t.Fatalf("PeekShared must return shared immutable value without deep-cloning")
+	}
+	if st := rc.Stats(); st.Hits != 1 || st.Misses != 1 {
+		t.Fatalf("expected Hits=1 Misses=1 after PeekShared hit, got %+v", st)
+	}
+
+	// Expiry: PeekShared returns (nil, false) without incrementing Misses.
+	advance(31 * time.Second)
+	if v, ok := rc.PeekShared("github", "list_issues", args); ok || v != nil {
+		t.Fatalf("expected expired PeekShared miss, got (%v, %v)", v, ok)
+	}
+	if st := rc.Stats(); st.Hits != 1 || st.Misses != 1 {
+		t.Fatalf("expired PeekShared must not alter counters, got %+v", st)
 	}
 }

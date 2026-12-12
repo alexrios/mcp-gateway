@@ -2,7 +2,6 @@ package upstream
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -22,6 +21,8 @@ import (
 const (
 	// maxRPCHistory bounds the in-memory RPC ring buffer so long-lived daemons never leak RAM.
 	maxRPCHistory = 1000
+	// maxListConcurrency bounds concurrent fan-out in ListAllTools/ListAllResources.
+	maxListConcurrency = 8
 )
 
 var (
@@ -110,34 +111,66 @@ func WithReaperInterval(d time.Duration) PoolOption {
 func WithRedactor(r StringRedactor) PoolOption {
 	return func(p *Pool) {
 		if r != nil {
-			p.redactor = r
+			p.redactor.Store(&redactorHolder{r: r})
 		}
 	}
 }
 
-type redactorFunc func(string) string
+type redactorHolder struct {
+	r StringRedactor
+}
 
-func (f redactorFunc) RedactString(s string) string { return f(s) }
+type poolRedactor struct {
+	p *Pool
+}
 
-// ToolSchemaInfo summarizes a live upstream tool's declared JSON Schema input parameters.
-type ToolSchemaInfo struct {
-	Known      bool
-	Properties map[string]struct{}
-	Required   map[string]struct{}
+func (pr poolRedactor) RedactString(s string) string {
+	return pr.p.redactString(s)
+}
+
+type serverEntry struct {
+	cfg            manifest.UpstreamServer
+	isMock         bool
+	idleTimeout    time.Duration
+	startupTimeout time.Duration
+	maxRestarts    int
+	prefix         string
+}
+
+func makeServerEntry(name string, cfg manifest.UpstreamServer) serverEntry {
+	cloned := cloneUpstreamConfig(cfg)
+	idleTimeout := cloned.IdleTimeout.Duration()
+	if idleTimeout <= 0 {
+		idleTimeout = manifest.DefaultIdleTimeout
+	}
+	startupTimeout := cloned.StartupTimeout.Duration()
+	if startupTimeout <= 0 {
+		startupTimeout = manifest.DefaultStartupTimeout
+	}
+	maxRestarts := cloned.EffectiveMaxRestarts()
+	if maxRestarts < 0 {
+		maxRestarts = 0
+	}
+	return serverEntry{
+		cfg:            cloned,
+		isMock:         strings.EqualFold(strings.TrimSpace(cloned.Mode), "mock"),
+		idleTimeout:    idleTimeout,
+		startupTimeout: startupTimeout,
+		maxRestarts:    maxRestarts,
+		prefix:         name + "__",
+	}
 }
 
 // Pool manages persistent multiplexed upstream MCP sessions (live stdio/HTTP/SSE and deterministic mock)
 // with lazy spawn, per-server singleflight connection establishment, bounded crash reconnect,
 // and background idle-timeout reaping.
 type Pool struct {
-	mu          sync.RWMutex
-	servers     map[string]manifest.UpstreamServer
-	sessions    map[string]*Session
-	toolSchemas map[string]map[string]ToolSchemaInfo
-	closed      bool
+	mu       sync.RWMutex
+	servers  map[string]serverEntry
+	sessions map[string]*Session
+	closed   bool
 
-	sfGroup  singleflight.Group
-	schemaSF singleflight.Group
+	sfGroup singleflight.Group
 
 	rpcCount    atomic.Int64
 	historyMu   sync.Mutex
@@ -147,12 +180,14 @@ type Pool struct {
 
 	mock             *MockBackend
 	resolver         SecretResolver
-	redactor         StringRedactor
+	redactor         atomic.Pointer[redactorHolder]
 	logger           *slog.Logger
 	rpcTimeout       time.Duration
 	transportFactory TransportFactory
 	callbacks        SessionCallbacks
 
+	poolCtx        context.Context
+	poolCancel     context.CancelFunc
 	reaperInterval time.Duration
 	stopReaper     chan struct{}
 	reaperDone     chan struct{}
@@ -162,19 +197,21 @@ type Pool struct {
 // NewPool creates a Pool from server configurations without spawning any upstream processes.
 // Upstreams are spawned lazily on first RPC via singleflight.
 func NewPool(cfg map[string]manifest.UpstreamServer, opts ...PoolOption) *Pool {
-	serversCopy := make(map[string]manifest.UpstreamServer, len(cfg))
+	serversCopy := make(map[string]serverEntry, len(cfg))
 	for k, v := range cfg {
-		serversCopy[k] = cloneUpstreamConfig(v)
+		serversCopy[k] = makeServerEntry(k, v)
 	}
 
+	poolCtx, poolCancel := context.WithCancel(context.Background())
 	p := &Pool{
 		servers:        serversCopy,
 		sessions:       make(map[string]*Session),
-		toolSchemas:    make(map[string]map[string]ToolSchemaInfo),
 		mock:           NewMockBackend(),
 		resolver:       defaultEnvResolver{},
 		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 		rpcTimeout:     manifest.DefaultRPCTimeout,
+		poolCtx:        poolCtx,
+		poolCancel:     poolCancel,
 		reaperInterval: 30 * time.Second,
 		stopReaper:     make(chan struct{}),
 		reaperDone:     make(chan struct{}),
@@ -216,19 +253,19 @@ func (p *Pool) RPCCount() int64 {
 
 // SetRedactor atomically updates the secret redactor applied to upstream stderr forwarding and logs.
 func (p *Pool) SetRedactor(r StringRedactor) {
-	p.mu.Lock()
-	p.redactor = r
-	p.mu.Unlock()
+	if r == nil {
+		p.redactor.Store(nil)
+		return
+	}
+	p.redactor.Store(&redactorHolder{r: r})
 }
 
 func (p *Pool) redactString(s string) string {
-	p.mu.RLock()
-	r := p.redactor
-	p.mu.RUnlock()
-	if r == nil {
+	h := p.redactor.Load()
+	if h == nil || h.r == nil {
 		return s
 	}
-	return r.RedactString(s)
+	return h.r.RedactString(s)
 }
 
 // RPCHistory returns a chronological snapshot copy of up to maxRPCHistory (1000) recent RPC calls.
@@ -250,13 +287,13 @@ func (p *Pool) RPCHistory() []string {
 // ActiveSessions returns the sorted names of currently live, connected upstream sessions.
 func (p *Pool) ActiveSessions() []string {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
-	var names []string
+	names := make([]string, 0, len(p.sessions))
 	for name, sess := range p.sessions {
 		if sess != nil && sess.Alive() {
 			names = append(names, name)
 		}
 	}
+	p.mu.RUnlock()
 	sort.Strings(names)
 	return names
 }
@@ -271,13 +308,13 @@ func (p *Pool) CallTool(ctx context.Context, server, rawToolName string, args ma
 // non-idempotent mutating tools), a crashed session is evicted without retrying the call so
 // mutations can never double-execute.
 func (p *Pool) CallToolWithRetry(ctx context.Context, server, rawToolName string, args map[string]any, retryable bool) (*mcp.CallToolResult, error) {
-	cfg, err := p.serverConfig(server)
+	entry, sess, err := p.serverEntryAndSession(server)
 	if err != nil {
 		return nil, err
 	}
-	p.recordRPC(fmt.Sprintf("tools/call:%s:%s", server, rawToolName))
+	p.recordRPC("tools/call:" + server + ":" + rawToolName)
 
-	if isMockMode(cfg) {
+	if entry.isMock {
 		return p.mock.CallTool(ctx, server, rawToolName, args)
 	}
 
@@ -285,12 +322,12 @@ func (p *Pool) CallToolWithRetry(ctx context.Context, server, rawToolName string
 	defer cancel()
 
 	// Strip legacy v3.5 "<server>__" namespace prefix before calling live upstream servers.
-	liveToolName := stripServerPrefix(server, rawToolName)
+	liveToolName := stripServerPrefix(entry.prefix, rawToolName)
 
 	var result *mcp.CallToolResult
-	err = p.withSessionRetry(callCtx, server, cfg, retryable, func(sess *Session) error {
+	err = p.withSessionRetry(callCtx, server, entry, sess, retryable, func(s *Session) error {
 		var callErr error
-		result, callErr = sess.CallTool(callCtx, liveToolName, args)
+		result, callErr = s.callTool(callCtx, liveToolName, args)
 		return callErr
 	})
 	return result, err
@@ -298,130 +335,32 @@ func (p *Pool) CallToolWithRetry(ctx context.Context, server, rawToolName string
 
 // IsMockServer reports whether server is configured in deterministic mock mode.
 func (p *Pool) IsMockServer(server string) bool {
-	cfg, err := p.serverConfig(server)
-	if err != nil {
+	p.mu.RLock()
+	if p.closed {
+		p.mu.RUnlock()
 		return false
 	}
-	return isMockMode(cfg)
-}
-
-// LookupToolSchema returns the cached JSON Schema parameter metadata for a live upstream tool,
-// lazily fetching tools/list once per live server via singleflight. Mock servers return (zero, false).
-func (p *Pool) LookupToolSchema(ctx context.Context, server, rawToolName string) (ToolSchemaInfo, bool) {
-	cfg, err := p.serverConfig(server)
-	if err != nil || isMockMode(cfg) {
-		return ToolSchemaInfo{}, false
-	}
-
-	liveName := stripServerPrefix(server, rawToolName)
-
-	p.mu.RLock()
-	if byTool, ok := p.toolSchemas[server]; ok {
-		info, found := lookupSchemaInMap(byTool, liveName, rawToolName)
-		p.mu.RUnlock()
-		return info, found
-	}
+	entry, ok := p.servers[server]
 	p.mu.RUnlock()
-
-	// Populate cache via singleflight (at most one tools/list per live server).
-	val, err, _ := p.schemaSF.Do(server, func() (any, error) {
-		p.mu.RLock()
-		if byTool, ok := p.toolSchemas[server]; ok {
-			p.mu.RUnlock()
-			return byTool, nil
-		}
-		p.mu.RUnlock()
-
-		callCtx, cancel := p.withDefaultTimeout(ctx)
-		defer cancel()
-
-		var tools []*mcp.Tool
-		listErr := p.withSessionRetry(callCtx, server, cfg, true, func(sess *Session) error {
-			var err error
-			tools, err = sess.ListTools(callCtx)
-			return err
-		})
-		if listErr != nil {
-			return nil, listErr
-		}
-
-		byTool := parseToolSchemas(tools)
-		p.mu.Lock()
-		if !p.closed {
-			p.toolSchemas[server] = byTool
-		}
-		p.mu.Unlock()
-		return byTool, nil
-	})
-	if err != nil || val == nil {
-		return ToolSchemaInfo{}, false
-	}
-	byTool, _ := val.(map[string]ToolSchemaInfo)
-	return lookupSchemaInMap(byTool, liveName, rawToolName)
+	return ok && entry.isMock
 }
 
-func stripServerPrefix(server, toolName string) string {
-	prefix := server + "__"
-	if strings.HasPrefix(toolName, prefix) && len(toolName) > len(prefix) {
+func stripServerPrefix(prefix, toolName string) string {
+	if len(toolName) > len(prefix) && strings.HasPrefix(toolName, prefix) {
 		return toolName[len(prefix):]
 	}
 	return toolName
 }
 
-func lookupSchemaInMap(byTool map[string]ToolSchemaInfo, liveName, rawName string) (ToolSchemaInfo, bool) {
-	if info, ok := byTool[liveName]; ok {
-		return info, true
-	}
-	if info, ok := byTool[rawName]; ok {
-		return info, true
-	}
-	return ToolSchemaInfo{}, false
-}
-
-func parseToolSchemas(tools []*mcp.Tool) map[string]ToolSchemaInfo {
-	out := make(map[string]ToolSchemaInfo, len(tools))
-	for _, t := range tools {
-		if t == nil || t.Name == "" {
-			continue
-		}
-		info := ToolSchemaInfo{
-			Known:      true,
-			Properties: make(map[string]struct{}),
-			Required:   make(map[string]struct{}),
-		}
-		if t.InputSchema != nil {
-			raw, err := json.Marshal(t.InputSchema)
-			if err == nil {
-				var parsed struct {
-					Properties map[string]any `json:"properties"`
-					Required   []string       `json:"required"`
-				}
-				if json.Unmarshal(raw, &parsed) == nil {
-					for prop := range parsed.Properties {
-						info.Properties[prop] = struct{}{}
-					}
-					for _, req := range parsed.Required {
-						if req != "" {
-							info.Required[req] = struct{}{}
-						}
-					}
-				}
-			}
-		}
-		out[t.Name] = info
-	}
-	return out
-}
-
 // ListTools lists tools available on server (mock or live).
 func (p *Pool) ListTools(ctx context.Context, server string) ([]*mcp.Tool, error) {
-	cfg, err := p.serverConfig(server)
+	entry, sess, err := p.serverEntryAndSession(server)
 	if err != nil {
 		return nil, err
 	}
-	p.recordRPC(fmt.Sprintf("tools/list:%s", server))
+	p.recordRPC("tools/list:" + server)
 
-	if isMockMode(cfg) {
+	if entry.isMock {
 		return p.mock.ListTools(server), nil
 	}
 
@@ -429,9 +368,9 @@ func (p *Pool) ListTools(ctx context.Context, server string) ([]*mcp.Tool, error
 	defer cancel()
 
 	var tools []*mcp.Tool
-	err = p.withSessionRetry(callCtx, server, cfg, true, func(sess *Session) error {
+	err = p.withSessionRetry(callCtx, server, entry, sess, true, func(s *Session) error {
 		var listErr error
-		tools, listErr = sess.ListTools(callCtx)
+		tools, listErr = s.listTools(callCtx)
 		return listErr
 	})
 	return tools, err
@@ -439,13 +378,13 @@ func (p *Pool) ListTools(ctx context.Context, server string) ([]*mcp.Tool, error
 
 // ListResources lists resources available on server (mock or live).
 func (p *Pool) ListResources(ctx context.Context, server string) ([]*mcp.Resource, error) {
-	cfg, err := p.serverConfig(server)
+	entry, sess, err := p.serverEntryAndSession(server)
 	if err != nil {
 		return nil, err
 	}
-	p.recordRPC(fmt.Sprintf("resources/list:%s", server))
+	p.recordRPC("resources/list:" + server)
 
-	if isMockMode(cfg) {
+	if entry.isMock {
 		return p.mock.ListResources(server), nil
 	}
 
@@ -453,9 +392,9 @@ func (p *Pool) ListResources(ctx context.Context, server string) ([]*mcp.Resourc
 	defer cancel()
 
 	var resources []*mcp.Resource
-	err = p.withSessionRetry(callCtx, server, cfg, true, func(sess *Session) error {
+	err = p.withSessionRetry(callCtx, server, entry, sess, true, func(s *Session) error {
 		var listErr error
-		resources, listErr = sess.ListResources(callCtx)
+		resources, listErr = s.listResources(callCtx)
 		return listErr
 	})
 	return resources, err
@@ -463,13 +402,13 @@ func (p *Pool) ListResources(ctx context.Context, server string) ([]*mcp.Resourc
 
 // ReadResource reads resource bytes and MIME type from server.
 func (p *Pool) ReadResource(ctx context.Context, server, uri string) ([]byte, string, error) {
-	cfg, err := p.serverConfig(server)
+	entry, sess, err := p.serverEntryAndSession(server)
 	if err != nil {
 		return nil, "", err
 	}
-	p.recordRPC(fmt.Sprintf("resources/read:%s:%s", server, uri))
+	p.recordRPC("resources/read:" + server + ":" + uri)
 
-	if isMockMode(cfg) {
+	if entry.isMock {
 		return p.mock.ReadResource(ctx, server, uri)
 	}
 
@@ -478,9 +417,9 @@ func (p *Pool) ReadResource(ctx context.Context, server, uri string) ([]byte, st
 
 	var data []byte
 	var mimeType string
-	err = p.withSessionRetry(callCtx, server, cfg, true, func(sess *Session) error {
+	err = p.withSessionRetry(callCtx, server, entry, sess, true, func(s *Session) error {
 		var readErr error
-		data, mimeType, readErr = sess.ReadResource(callCtx, uri)
+		data, mimeType, readErr = s.readResource(callCtx, uri)
 		return readErr
 	})
 	return data, mimeType, err
@@ -495,27 +434,78 @@ func (p *Pool) ListAllTools(ctx context.Context) (map[string][]*mcp.Tool, error)
 		return nil, ErrPoolClosed
 	}
 	names := make([]string, 0, len(p.servers))
-	for name := range p.servers {
+	liveCount := 0
+	for name, entry := range p.servers {
 		names = append(names, name)
+		if !entry.isMock {
+			liveCount++
+		}
 	}
 	p.mu.RUnlock()
 
 	sort.Strings(names)
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	out := make(map[string][]*mcp.Tool, len(names))
-	for _, name := range names {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		tools, err := p.ListTools(ctx, name)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
+	if liveCount <= 1 || len(names) <= 1 {
+		for _, name := range names {
+			if err := ctx.Err(); err != nil {
+				return nil, err
 			}
-			p.logger.Warn("skipping tool catalog for server", "server", name, "err", p.redactString(err.Error()))
+			tools, err := p.ListTools(ctx, name)
+			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				p.logger.Warn("skipping tool catalog for server", "server", name, "err", p.redactString(err.Error()))
+				continue
+			}
+			out[name] = tools
+		}
+		return out, nil
+	}
+
+	type toolResult struct {
+		tools []*mcp.Tool
+		err   error
+	}
+	results := make([]toolResult, len(names))
+	sem := make(chan struct{}, min(len(names), maxListConcurrency))
+	var wg sync.WaitGroup
+loopTools:
+	for i, name := range names {
+		select {
+		case <-ctx.Done():
+			break loopTools
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(idx int, srvName string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := ctx.Err(); err != nil {
+				results[idx].err = err
+				return
+			}
+			tools, err := p.ListTools(ctx, srvName)
+			results[idx] = toolResult{tools: tools, err: err}
+		}(i, name)
+	}
+	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	for i, name := range names {
+		res := results[i]
+		if res.err != nil {
+			p.logger.Warn("skipping tool catalog for server", "server", name, "err", p.redactString(res.err.Error()))
 			continue
 		}
-		out[name] = tools
+		out[name] = res.tools
 	}
 	return out, nil
 }
@@ -529,35 +519,44 @@ func (p *Pool) ListAllResources(ctx context.Context) ([]ResourceMeta, error) {
 		return nil, ErrPoolClosed
 	}
 	names := make([]string, 0, len(p.servers))
-	cfgs := make(map[string]manifest.UpstreamServer, len(p.servers))
-	for name, cfg := range p.servers {
+	isMock := make(map[string]bool, len(p.servers))
+	liveCount := 0
+	for name, entry := range p.servers {
 		names = append(names, name)
-		cfgs[name] = cfg
+		isMock[name] = entry.isMock
+		if !entry.isMock {
+			liveCount++
+		}
 	}
 	p.mu.RUnlock()
 
 	sort.Strings(names)
 
-	var metas []ResourceMeta
-	for _, name := range names {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		cfg := cfgs[name]
-		if isMockMode(cfg) {
-			metas = append(metas, p.mock.ResourceMetas(name)...)
-			continue
-		}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 
+	type resSlot struct {
+		metas []ResourceMeta
+		err   error
+	}
+	slots := make([]resSlot, len(names))
+
+	fetchOne := func(idx int, name string) {
+		if err := ctx.Err(); err != nil {
+			slots[idx].err = err
+			return
+		}
+		if isMock[name] {
+			slots[idx].metas = p.mock.ResourceMetas(name)
+			return
+		}
 		resources, err := p.ListResources(ctx, name)
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			// Many live MCP servers only expose tools and do not implement resources/list.
-			p.logger.Debug("skipping live resource catalog for server", "server", name, "err", p.redactString(err.Error()))
-			continue
+			slots[idx].err = err
+			return
 		}
+		list := make([]ResourceMeta, 0, len(resources))
 		for _, r := range resources {
 			if r == nil || r.URI == "" {
 				continue
@@ -566,7 +565,7 @@ func (p *Pool) ListAllResources(ctx context.Context) ([]ResourceMeta, error) {
 			if rName == "" {
 				rName = r.URI
 			}
-			metas = append(metas, ResourceMeta{
+			list = append(list, ResourceMeta{
 				Server:      name,
 				URI:         r.URI,
 				Name:        rName,
@@ -575,19 +574,76 @@ func (p *Pool) ListAllResources(ctx context.Context) ([]ResourceMeta, error) {
 				SizeBytes:   r.Size,
 			})
 		}
+		slots[idx].metas = list
+	}
+
+	if liveCount <= 1 || len(names) <= 1 {
+		for i, name := range names {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			fetchOne(i, name)
+			if slots[i].err != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+	} else {
+		sem := make(chan struct{}, min(liveCount, maxListConcurrency))
+		var wg sync.WaitGroup
+	loopResources:
+		for i, name := range names {
+			if isMock[name] {
+				slots[i].metas = p.mock.ResourceMetas(name)
+				continue
+			}
+			select {
+			case <-ctx.Done():
+				break loopResources
+			case sem <- struct{}{}:
+			}
+			wg.Add(1)
+			go func(idx int, srvName string) {
+				defer wg.Done()
+				defer func() { <-sem }()
+				fetchOne(idx, srvName)
+			}(i, name)
+		}
+		wg.Wait()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+
+	total := 0
+	for i, name := range names {
+		if slots[i].err != nil {
+			// Many live MCP servers only expose tools and do not implement resources/list.
+			p.logger.Debug("skipping live resource catalog for server", "server", name, "err", p.redactString(slots[i].err.Error()))
+			continue
+		}
+		total += len(slots[i].metas)
+	}
+	if total == 0 {
+		return nil, nil
+	}
+	metas := make([]ResourceMeta, 0, total)
+	for i := range slots {
+		if slots[i].err == nil && len(slots[i].metas) > 0 {
+			metas = append(metas, slots[i].metas...)
+		}
 	}
 	return metas, nil
 }
 
 // Ping checks liveness of an upstream server and returns the round-trip latency.
 func (p *Pool) Ping(ctx context.Context, server string) (time.Duration, error) {
-	cfg, err := p.serverConfig(server)
+	entry, sess, err := p.serverEntryAndSession(server)
 	if err != nil {
 		return 0, err
 	}
-	p.recordRPC(fmt.Sprintf("ping:%s", server))
+	p.recordRPC("ping:" + server)
 
-	if isMockMode(cfg) {
+	if entry.isMock {
 		return time.Microsecond, nil
 	}
 
@@ -595,9 +651,9 @@ func (p *Pool) Ping(ctx context.Context, server string) (time.Duration, error) {
 	defer cancel()
 
 	var latency time.Duration
-	err = p.withSessionRetry(callCtx, server, cfg, true, func(sess *Session) error {
+	err = p.withSessionRetry(callCtx, server, entry, sess, true, func(s *Session) error {
 		var pingErr error
-		latency, pingErr = sess.Ping(callCtx)
+		latency, pingErr = s.ping(callCtx)
 		return pingErr
 	})
 	return latency, err
@@ -608,31 +664,25 @@ func (p *Pool) Ping(ctx context.Context, server string) (time.Duration, error) {
 func (p *Pool) UpdateServers(cfg map[string]manifest.UpstreamServer) {
 	var toClose []*Session
 
+	next := make(map[string]serverEntry, len(cfg))
+	for name, srv := range cfg {
+		next[name] = makeServerEntry(name, srv)
+	}
+
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
 		return
 	}
 
-	next := make(map[string]manifest.UpstreamServer, len(cfg))
-	for name, srv := range cfg {
-		next[name] = cloneUpstreamConfig(srv)
-	}
-
 	for name, sess := range p.sessions {
-		newCfg, exists := next[name]
-		oldCfg := p.servers[name]
-		if !exists || !sameConnectionConfig(oldCfg, newCfg) {
+		newEntry, exists := next[name]
+		oldEntry := p.servers[name]
+		if !exists || !sameConnectionConfig(oldEntry.cfg, newEntry.cfg) {
 			delete(p.sessions, name)
-			delete(p.toolSchemas, name)
 			if sess != nil {
 				toClose = append(toClose, sess)
 			}
-		}
-	}
-	for name := range p.toolSchemas {
-		if _, exists := next[name]; !exists {
-			delete(p.toolSchemas, name)
 		}
 	}
 	p.servers = next
@@ -647,6 +697,7 @@ func (p *Pool) UpdateServers(cfg map[string]manifest.UpstreamServer) {
 func (p *Pool) Close() error {
 	var firstErr error
 	p.closeOnce.Do(func() {
+		p.poolCancel()
 		close(p.stopReaper)
 		<-p.reaperDone
 
@@ -681,17 +732,25 @@ func (p *Pool) Close() error {
 	return firstErr
 }
 
-func (p *Pool) serverConfig(server string) (manifest.UpstreamServer, error) {
+func (p *Pool) serverEntryAndSession(server string) (serverEntry, *Session, error) {
 	p.mu.RLock()
-	defer p.mu.RUnlock()
 	if p.closed {
-		return manifest.UpstreamServer{}, ErrPoolClosed
+		p.mu.RUnlock()
+		return serverEntry{}, nil, ErrPoolClosed
 	}
-	cfg, ok := p.servers[server]
+	entry, ok := p.servers[server]
 	if !ok {
-		return manifest.UpstreamServer{}, fmt.Errorf("%w: %q", ErrUnknownServer, server)
+		p.mu.RUnlock()
+		return serverEntry{}, nil, fmt.Errorf("%w: %q", ErrUnknownServer, server)
 	}
-	return cfg, nil
+	var sess *Session
+	if !entry.isMock {
+		if s := p.sessions[server]; s != nil && s.Alive() {
+			sess = s
+		}
+	}
+	p.mu.RUnlock()
+	return entry, sess, nil
 }
 
 func (p *Pool) getOrConnect(ctx context.Context, server string) (*Session, error) {
@@ -702,12 +761,15 @@ func (p *Pool) getOrConnect(ctx context.Context, server string) (*Session, error
 	}
 	if sess, ok := p.sessions[server]; ok && sess != nil && sess.Alive() {
 		p.mu.RUnlock()
-		sess.Touch()
 		return sess, nil
 	}
 	p.mu.RUnlock()
 
-	val, err, _ := p.sfGroup.Do(server, func() (any, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	ch := p.sfGroup.DoChan(server, func() (any, error) {
 		p.mu.RLock()
 		if p.closed {
 			p.mu.RUnlock()
@@ -715,37 +777,31 @@ func (p *Pool) getOrConnect(ctx context.Context, server string) (*Session, error
 		}
 		if sess, ok := p.sessions[server]; ok && sess != nil && sess.Alive() {
 			p.mu.RUnlock()
-			sess.Touch()
 			return sess, nil
 		}
-		cfg, ok := p.servers[server]
+		entry, ok := p.servers[server]
 		p.mu.RUnlock()
 		if !ok {
 			return nil, fmt.Errorf("%w: %q", ErrUnknownServer, server)
 		}
 
+		// Detach caller cancellation so Caller A cancelling does not abort coalesced Caller B,
+		// while still bounding dial by StartupTimeout and cancelling promptly on Pool.Close().
+		dialCtx, cancelDial := context.WithTimeout(context.WithoutCancel(ctx), entry.startupTimeout)
+		defer cancelDial()
+		stopPoolCancel := context.AfterFunc(p.poolCtx, cancelDial)
+		defer stopPoolCancel()
+
 		var customTransport mcp.Transport
 		if p.transportFactory != nil {
 			var tfErr error
-			customTransport, tfErr = p.transportFactory(ctx, server, cfg)
+			customTransport, tfErr = p.transportFactory(dialCtx, server, entry.cfg)
 			if tfErr != nil {
 				return nil, fmt.Errorf("upstream %q: transport factory: %w", server, tfErr)
 			}
 		}
 
-		// Also invalidate cached tool schemas on tools/list_changed notifications.
-		callbacks := p.callbacks
-		origOnToolsChanged := callbacks.OnToolListChanged
-		callbacks.OnToolListChanged = func(srvName string) {
-			p.mu.Lock()
-			delete(p.toolSchemas, srvName)
-			p.mu.Unlock()
-			if origOnToolsChanged != nil {
-				origOnToolsChanged(srvName)
-			}
-		}
-
-		sess, err := DialSession(ctx, server, cfg, p.resolver, p.logger, customTransport, callbacks, redactorFunc(p.redactString))
+		sess, err := DialSession(dialCtx, server, entry.cfg, p.resolver, p.logger, customTransport, p.callbacks, poolRedactor{p: p})
 		if err != nil {
 			return nil, err
 		}
@@ -765,10 +821,16 @@ func (p *Pool) getOrConnect(ctx context.Context, server string) (*Session, error
 		}
 		return sess, nil
 	})
-	if err != nil {
-		return nil, err
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*Session), nil
 	}
-	return val.(*Session), nil
 }
 
 func (p *Pool) evictSession(server string, target *Session) {
@@ -783,11 +845,8 @@ func (p *Pool) evictSession(server string, target *Session) {
 	}
 }
 
-func (p *Pool) withSessionRetry(ctx context.Context, server string, cfg manifest.UpstreamServer, retryable bool, fn func(*Session) error) error {
-	maxRestarts := cfg.EffectiveMaxRestarts()
-	if maxRestarts < 0 {
-		maxRestarts = 0
-	}
+func (p *Pool) withSessionRetry(ctx context.Context, server string, entry serverEntry, initialSess *Session, retryable bool, fn func(*Session) error) error {
+	maxRestarts := entry.maxRestarts
 
 	var lastErr error
 	backoff := 25 * time.Millisecond
@@ -796,7 +855,13 @@ func (p *Pool) withSessionRetry(ctx context.Context, server string, cfg manifest
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		sess, err := p.getOrConnect(ctx, server)
+		var sess *Session
+		var err error
+		if attempt == 0 && initialSess != nil {
+			sess = initialSess
+		} else {
+			sess, err = p.getOrConnect(ctx, server)
+		}
 		if err != nil {
 			lastErr = err
 			if !retryable || attempt == maxRestarts || ctx.Err() != nil || errors.Is(err, ErrPoolClosed) || errors.Is(err, ErrUnknownServer) {
@@ -856,7 +921,13 @@ func (p *Pool) idleReaperLoop() {
 }
 
 func (p *Pool) reapIdleSessions(now time.Time) {
-	var expired []*Session
+	type reapedSession struct {
+		name    string
+		sess    *Session
+		idleFor time.Duration
+		logIdle bool
+	}
+	var expired []reapedSession
 
 	p.mu.Lock()
 	for name, sess := range p.sessions {
@@ -866,24 +937,31 @@ func (p *Pool) reapIdleSessions(now time.Time) {
 		}
 		if !sess.Alive() {
 			delete(p.sessions, name)
-			expired = append(expired, sess)
+			expired = append(expired, reapedSession{name: name, sess: sess})
 			continue
 		}
-		cfg := p.servers[name]
-		idleTimeout := cfg.IdleTimeout.Duration()
+		entry := p.servers[name]
+		idleTimeout := entry.idleTimeout
 		if idleTimeout <= 0 {
 			idleTimeout = manifest.DefaultIdleTimeout
 		}
-		if now.Sub(sess.LastUsed()) >= idleTimeout {
-			p.logger.Info("reaping idle upstream session", "server", name, "idle_for", now.Sub(sess.LastUsed()))
+		if idleFor := now.Sub(sess.LastUsed()); idleFor >= idleTimeout {
 			delete(p.sessions, name)
-			expired = append(expired, sess)
+			expired = append(expired, reapedSession{
+				name:    name,
+				sess:    sess,
+				idleFor: idleFor,
+				logIdle: true,
+			})
 		}
 	}
 	p.mu.Unlock()
 
-	for _, sess := range expired {
-		_ = sess.Close()
+	for _, item := range expired {
+		if item.logIdle {
+			p.logger.Info("reaping idle upstream session", "server", item.name, "idle_for", item.idleFor)
+		}
+		_ = item.sess.Close()
 	}
 }
 
@@ -908,10 +986,6 @@ func (p *Pool) recordRPC(entry string) {
 		p.historyHead = (p.historyHead + 1) % maxRPCHistory
 	}
 	p.historyMu.Unlock()
-}
-
-func isMockMode(cfg manifest.UpstreamServer) bool {
-	return strings.EqualFold(strings.TrimSpace(cfg.Mode), "mock")
 }
 
 func sleepContext(ctx context.Context, d time.Duration) bool {

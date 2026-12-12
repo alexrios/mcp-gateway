@@ -7,11 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -597,5 +599,76 @@ func TestNonLoopbackHTTPBindRequiresBearerToken(t *testing.T) {
 	defer shutCancel()
 	if err := d.Shutdown(shutCtx); err != nil {
 		t.Fatalf("daemon.Shutdown: %v", err)
+	}
+}
+
+func TestWaitForDaemonReadyProgressiveBackoffAndCancel(t *testing.T) {
+	tmpDir, err := os.MkdirTemp("", "mcpgw-wait-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	sockPath := filepath.Join(tmpDir, "ready.sock")
+	logPath := filepath.Join(tmpDir, "d.log")
+
+	// Start listener asynchronously after 5ms; progressive backoff (2ms -> 4ms -> ...) should connect rapidly.
+	var ln net.Listener
+	lnReady := make(chan error, 1)
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		var lerr error
+		ln, lerr = net.Listen("unix", sockPath)
+		lnReady <- lerr
+	}()
+
+	start := time.Now()
+	conn, err := waitForDaemonReady(context.Background(), sockPath, logPath, 2*time.Second, 500*time.Millisecond)
+	elapsed := time.Since(start)
+	if lerr := <-lnReady; lerr != nil {
+		t.Fatalf("listen unix: %v", lerr)
+	}
+	defer ln.Close()
+	if err != nil {
+		t.Fatalf("waitForDaemonReady failed: %v", err)
+	}
+	_ = conn.Close()
+	if elapsed > 200*time.Millisecond {
+		t.Fatalf("expected fast progressive backoff dial, took %s", elapsed)
+	}
+
+	// Cancellation must abort waitForDaemonReady promptly.
+	cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	_, err = waitForDaemonReady(cancelCtx, filepath.Join(tmpDir, "missing.sock"), logPath, 5*time.Second, 100*time.Millisecond)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on cancelled waitForDaemonReady, got: %v", err)
+	}
+}
+
+func TestFlockContextRespectsCancellation(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "spawn.lock")
+	holder, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("open holder: %v", err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(holder.Fd()), syscall.LOCK_UN)
+		_ = holder.Close()
+	}()
+	if err := syscall.Flock(int(holder.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("holder flock: %v", err)
+	}
+
+	waiter, err := os.OpenFile(lockPath, os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatalf("open waiter: %v", err)
+	}
+	defer waiter.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Millisecond)
+	defer cancel()
+	if err := flockContext(ctx, int(waiter.Fd()), 5*time.Second); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded while lock is held, got: %v", err)
 	}
 }

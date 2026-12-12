@@ -123,9 +123,10 @@ type MetricsResponse struct {
 // Daemon hosts one shared GatewayServer across concurrent Unix domain socket MCP clients
 // and/or Streamable HTTP clients with /healthz and /metrics control endpoints.
 type Daemon struct {
-	gw     *server.GatewayServer
-	cfg    Config
-	logger *slog.Logger
+	gw                 *server.GatewayServer
+	cfg                Config
+	logger             *slog.Logger
+	expectedAuthHeader []byte
 
 	startedAt        time.Time
 	activeClients    atomic.Int64
@@ -157,7 +158,8 @@ func New(gw *server.GatewayServer, cfg Config) (*Daemon, error) {
 	if strings.TrimSpace(cfg.SocketPath) == "" && strings.TrimSpace(cfg.HTTPListen) == "" {
 		return nil, errors.New("daemon: at least one of SocketPath or HTTPListen must be configured")
 	}
-	if strings.TrimSpace(cfg.HTTPListen) != "" && strings.TrimSpace(cfg.BearerToken) == "" && !isLoopbackListenAddr(cfg.HTTPListen) {
+	token := strings.TrimSpace(cfg.BearerToken)
+	if strings.TrimSpace(cfg.HTTPListen) != "" && token == "" && !isLoopbackListenAddr(cfg.HTTPListen) {
 		return nil, fmt.Errorf("%w: %q (bind to 127.0.0.1/localhost/::1 or set --bearer-token / MCPGW_BEARER_TOKEN)", ErrInsecureHTTPBind, cfg.HTTPListen)
 	}
 	if cfg.Logger == nil {
@@ -166,10 +168,15 @@ func New(gw *server.GatewayServer, cfg Config) (*Daemon, error) {
 	if cfg.ShutdownGrace <= 0 {
 		cfg.ShutdownGrace = DefaultShutdownGrace
 	}
+	var expectedAuthHeader []byte
+	if token != "" {
+		expectedAuthHeader = []byte("Bearer " + token)
+	}
 	return &Daemon{
-		gw:     gw,
-		cfg:    cfg,
-		logger: cfg.Logger,
+		gw:                 gw,
+		cfg:                cfg,
+		logger:             cfg.Logger,
+		expectedAuthHeader: expectedAuthHeader,
 	}, nil
 }
 
@@ -522,7 +529,7 @@ func (d *Daemon) handleUDSConn(runCtx context.Context, conn net.Conn, forceReadO
 }
 
 func (d *Daemon) startHTTP(runCtx context.Context) error {
-	if strings.TrimSpace(d.cfg.BearerToken) == "" && !isLoopbackListenAddr(d.cfg.HTTPListen) {
+	if len(d.expectedAuthHeader) == 0 && !isLoopbackListenAddr(d.cfg.HTTPListen) {
 		return fmt.Errorf("%w: %q (bind to 127.0.0.1/localhost/::1 or set --bearer-token / MCPGW_BEARER_TOKEN)", ErrInsecureHTTPBind, d.cfg.HTTPListen)
 	}
 	ln, err := net.Listen("tcp", d.cfg.HTTPListen)
@@ -567,18 +574,22 @@ func (d *Daemon) startHTTP(runCtx context.Context) error {
 	return nil
 }
 
+var (
+	unauthorizedBody = []byte(`{"error":"unauthorized"}`)
+	healthOKBody     = []byte("{\"status\":\"ok\"}\n")
+)
+
 func (d *Daemon) withBearerAuth(next http.Handler) http.Handler {
-	token := strings.TrimSpace(d.cfg.BearerToken)
-	if token == "" {
+	if len(d.expectedAuthHeader) == 0 {
 		return next
 	}
-	expected := "Bearer " + token
+	expected := d.expectedAuthHeader
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got := r.Header.Get("Authorization")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(expected)) != 1 {
+		if subtle.ConstantTimeCompare([]byte(got), expected) != 1 {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
-			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			_, _ = w.Write(unauthorizedBody)
 			return
 		}
 		next.ServeHTTP(w, r)
@@ -590,7 +601,9 @@ func (d *Daemon) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	writeJSON(w, http.StatusOK, HealthResponse{Status: "ok"})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(healthOKBody)
 }
 
 func (d *Daemon) handleMetrics(w http.ResponseWriter, r *http.Request) {

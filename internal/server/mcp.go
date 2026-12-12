@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -68,20 +69,23 @@ type ServerOptions struct {
 }
 
 type managedServer struct {
-	srv          *mcp.Server
-	opts         ServerOptions
-	mu           sync.Mutex
-	resourceURIs map[string]struct{}
+	srv           *mcp.Server
+	opts          ServerOptions
+	syncedVersion atomic.Uint64 // stores gateway.ResourceVersion()+1 once synced (0 = unsynced)
+	mu            sync.Mutex
+	resourceURIs  map[string]struct{}
 }
 
 // GatewayServer binds a shared *sandbox.Gateway to one or more MCP 2025-06-18 server
 // instances exposing strictly 2 O(1) Code-Mode tools (search_tools, execute) plus
 // resources/list and resources/read.
 type GatewayServer struct {
-	gateway *sandbox.Gateway
-	logger  *slog.Logger
-	name    string
-	version string
+	gateway        *sandbox.Gateway
+	logger         *slog.Logger
+	name           string
+	version        string
+	schemaCache    *mcp.SchemaCache
+	toolsListCache atomic.Pointer[mcp.ListToolsResult]
 
 	mu      sync.Mutex
 	servers map[*managedServer]struct{}
@@ -94,11 +98,12 @@ func New(gw *sandbox.Gateway, opts ...Option) *GatewayServer {
 		name = strings.TrimSpace(gw.Manifest().Gateway.Name)
 	}
 	s := &GatewayServer{
-		gateway: gw,
-		logger:  slog.New(slog.NewTextHandler(io.Discard, nil)),
-		name:    name,
-		version: ServerVersion,
-		servers: make(map[*managedServer]struct{}),
+		gateway:     gw,
+		logger:      slog.New(slog.NewTextHandler(io.Discard, nil)),
+		name:        name,
+		version:     ServerVersion,
+		schemaCache: mcp.NewSchemaCache(),
+		servers:     make(map[*managedServer]struct{}),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -130,7 +135,8 @@ func (g *GatewayServer) NewMCPServerWithOptions(ctx context.Context, opts Server
 			Version: g.version,
 		},
 		&mcp.ServerOptions{
-			Logger: g.logger,
+			Logger:      g.logger,
+			SchemaCache: g.schemaCache,
 			Capabilities: &mcp.ServerCapabilities{
 				Tools: &mcp.ToolCapabilities{
 					ListChanged: true,
@@ -154,12 +160,30 @@ func (g *GatewayServer) NewMCPServerWithOptions(ctx context.Context, opts Server
 		g.logger.Warn("initial resource catalog sync failed", "err", g.redactString(err.Error()))
 	}
 
-	// Keep resources/list synchronized with lazily indexed resources or manifest reloads.
+	// Keep resources/list synchronized with lazily indexed resources or manifest reloads,
+	// and serve tools/list from a pre-marshaled O(1) cache to avoid per-call jsonschema marshaling.
 	srv.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
 		return func(reqCtx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if method == "resources/list" {
+			switch method {
+			case "resources/list":
 				if err := g.syncManagedResources(reqCtx, ms); err != nil {
 					g.logger.Warn("refresh resources before resources/list failed", "err", g.redactString(err.Error()))
+				}
+			case "tools/list":
+				if listReq, ok := req.(*mcp.ListToolsRequest); ok && (listReq.Params == nil || listReq.Params.Cursor == "") {
+					if cached := g.toolsListCache.Load(); cached != nil {
+						return cached, nil
+					}
+					res, err := next(reqCtx, method, req)
+					if err != nil {
+						return nil, err
+					}
+					if ltr, ok := res.(*mcp.ListToolsResult); ok && ltr != nil && ltr.NextCursor == "" && len(ltr.Meta) == 0 {
+						cached := cloneToolsListWithRawSchemas(ltr)
+						g.toolsListCache.Store(cached)
+						return cached, nil
+					}
+					return res, nil
 				}
 			}
 			return next(reqCtx, method, req)
@@ -208,11 +232,38 @@ func (g *GatewayServer) Refresh(ctx context.Context) {
 	}
 	g.mu.Unlock()
 
+	g.toolsListCache.Store(nil)
 	for _, ms := range snapshot {
 		g.registerTools(ms.srv, ms.opts)
+		ms.syncedVersion.Store(0)
 		if err := g.syncManagedResources(ctx, ms); err != nil {
 			g.logger.Warn("refresh managed server resources failed", "err", g.redactString(err.Error()))
 		}
+	}
+	g.toolsListCache.Store(nil)
+}
+
+func cloneToolsListWithRawSchemas(ltr *mcp.ListToolsResult) *mcp.ListToolsResult {
+	tools := make([]*mcp.Tool, len(ltr.Tools))
+	for i, t := range ltr.Tools {
+		if t == nil {
+			continue
+		}
+		cp := *t
+		if t.InputSchema != nil {
+			if raw, err := json.Marshal(t.InputSchema); err == nil {
+				cp.InputSchema = json.RawMessage(raw)
+			}
+		}
+		if t.OutputSchema != nil {
+			if raw, err := json.Marshal(t.OutputSchema); err == nil {
+				cp.OutputSchema = json.RawMessage(raw)
+			}
+		}
+		tools[i] = &cp
+	}
+	return &mcp.ListToolsResult{
+		Tools: tools,
 	}
 }
 
@@ -223,9 +274,16 @@ func (g *GatewayServer) redactString(s string) string {
 	return g.gateway.RedactString(s)
 }
 
+type redactedError interface {
+	IsRedacted() bool
+}
+
 func (g *GatewayServer) redactError(err error) error {
 	if err == nil {
 		return nil
+	}
+	if re, ok := err.(redactedError); ok && re.IsRedacted() {
+		return err
 	}
 	orig := err.Error()
 	redacted := g.redactString(orig)
@@ -278,16 +336,9 @@ func (g *GatewayServer) handleSearchTools(
 		return nil, nil, g.redactError(err)
 	}
 
-	raw, marshalErr := json.Marshal(res)
-	if marshalErr != nil {
-		return nil, nil, g.redactError(fmt.Errorf("marshal search_tools result: %w", marshalErr))
-	}
-
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: string(raw)},
-		},
-	}, res, nil
+	// Returning (nil, res, nil) lets go-sdk marshal res once into both StructuredContent
+	// and TextContent instead of marshaling twice.
+	return nil, res, nil
 }
 
 func (g *GatewayServer) handleExecute(
@@ -305,16 +356,9 @@ func (g *GatewayServer) handleExecute(
 		return nil, nil, g.redactError(err)
 	}
 
-	raw, marshalErr := json.Marshal(res)
-	if marshalErr != nil {
-		return nil, nil, g.redactError(fmt.Errorf("marshal execute result: %w", marshalErr))
-	}
-
-	return &mcp.CallToolResult{
-		Content: []mcp.Content{
-			&mcp.TextContent{Text: string(raw)},
-		},
-	}, res, nil
+	// Returning (nil, res, nil) lets go-sdk marshal res once (via ExecuteResult.MarshalJSON)
+	// into both StructuredContent and TextContent.
+	return nil, res, nil
 }
 
 func (g *GatewayServer) registerResourceTemplate(srv *mcp.Server) {
@@ -365,11 +409,25 @@ func (g *GatewayServer) handleReadResource(
 }
 
 func isTextContent(mimeType string, data []byte) bool {
-	mt := strings.ToLower(strings.TrimSpace(mimeType))
-	if strings.HasPrefix(mt, "text/") || mt == "application/json" || mt == "application/yaml" || mt == "application/xml" {
+	mt := mimeType
+	if idx := strings.IndexByte(mt, ';'); idx >= 0 {
+		mt = mt[:idx]
+	}
+	mt = strings.ToLower(strings.TrimSpace(mt))
+	if strings.HasPrefix(mt, "text/") ||
+		mt == "application/json" ||
+		mt == "application/yaml" ||
+		mt == "application/xml" ||
+		mt == "application/javascript" ||
+		strings.HasSuffix(mt, "+json") ||
+		strings.HasSuffix(mt, "+xml") {
 		return true
 	}
-	if strings.HasPrefix(mt, "image/") || strings.HasPrefix(mt, "audio/") || strings.HasPrefix(mt, "video/") || mt == "application/pdf" || mt == "application/octet-stream" {
+	if strings.HasPrefix(mt, "image/") ||
+		strings.HasPrefix(mt, "audio/") ||
+		strings.HasPrefix(mt, "video/") ||
+		mt == "application/pdf" ||
+		mt == "application/octet-stream" {
 		return false
 	}
 	return utf8.Valid(data)
@@ -379,6 +437,21 @@ func (g *GatewayServer) syncManagedResources(ctx context.Context, ms *managedSer
 	if g.gateway == nil {
 		return nil
 	}
+
+	// O(1) lock-free fast path when resource catalog version is unchanged since last sync.
+	ver := g.gateway.ResourceVersion()
+	if ms.syncedVersion.Load() == ver+1 {
+		return nil
+	}
+
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+
+	ver = g.gateway.ResourceVersion()
+	if ms.syncedVersion.Load() == ver+1 {
+		return nil
+	}
+
 	metas, err := g.gateway.ListResources(ctx)
 	if err != nil {
 		return err
@@ -393,9 +466,6 @@ func (g *GatewayServer) syncManagedResources(ctx context.Context, ms *managedSer
 		desired[uri] = m
 	}
 
-	ms.mu.Lock()
-	defer ms.mu.Unlock()
-
 	var toRemove []string
 	for existingURI := range ms.resourceURIs {
 		if _, ok := desired[existingURI]; !ok {
@@ -409,31 +479,33 @@ func (g *GatewayServer) syncManagedResources(ctx context.Context, ms *managedSer
 		}
 	}
 
-	uris := make([]string, 0, len(desired))
+	var toAdd []string
 	for uri := range desired {
-		uris = append(uris, uri)
+		if _, exists := ms.resourceURIs[uri]; !exists {
+			toAdd = append(toAdd, uri)
+		}
 	}
-	sort.Strings(uris)
+	if len(toAdd) > 0 {
+		sort.Strings(toAdd)
+		for _, uri := range toAdd {
+			m := desired[uri]
+			name := strings.TrimSpace(m.Name)
+			if name == "" {
+				name = uri
+			}
+			ms.srv.AddResource(&mcp.Resource{
+				URI:         uri,
+				Name:        name,
+				Title:       m.Server + ": " + name,
+				Description: m.Description,
+				MIMEType:    m.MimeType,
+				Size:        m.SizeBytes,
+			}, g.handleReadResource)
+			ms.resourceURIs[uri] = struct{}{}
+		}
+	}
 
-	for _, uri := range uris {
-		if _, exists := ms.resourceURIs[uri]; exists {
-			continue
-		}
-		m := desired[uri]
-		name := strings.TrimSpace(m.Name)
-		if name == "" {
-			name = uri
-		}
-		ms.srv.AddResource(&mcp.Resource{
-			URI:         uri,
-			Name:        name,
-			Title:       m.Server + ": " + name,
-			Description: m.Description,
-			MIMEType:    m.MimeType,
-			Size:        m.SizeBytes,
-		}, g.handleReadResource)
-		ms.resourceURIs[uri] = struct{}{}
-	}
+	ms.syncedVersion.Store(ver + 1)
 	return nil
 }
 

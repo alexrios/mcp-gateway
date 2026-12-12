@@ -8,8 +8,10 @@ import (
 	"io"
 	"log/slog"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/alexrios/mcp-gateway/internal/blobs"
@@ -19,6 +21,8 @@ import (
 	"github.com/alexrios/mcp-gateway/internal/policy"
 	"github.com/alexrios/mcp-gateway/internal/telemetry"
 	"github.com/alexrios/mcp-gateway/internal/upstream"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+	segjson "github.com/segmentio/encoding/json"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/singleflight"
 )
@@ -149,6 +153,73 @@ type ExecuteResult struct {
 	BlobOffloads       int          `json:"blob_offloads"`
 	InvalidatedServers []string     `json:"invalidated_servers,omitempty"`
 	WallMS             float64      `json:"wall_ms"`
+
+	// rawResultJSON caches the Context Firewall's pre-marshaled JSON bytes for Result
+	// so MarshalJSON splices them verbatim without re-marshaling Result.
+	rawResultJSON json.RawMessage
+}
+
+// MarshalJSON encodes ExecuteResult using segmentio/encoding/json, splicing pre-marshaled
+// Context Firewall bytes verbatim when available so server/go-sdk never re-marshal Result.
+func (r ExecuteResult) MarshalJSON() ([]byte, error) {
+	rawRes := r.rawResultJSON
+	if len(rawRes) == 0 {
+		var err error
+		rawRes, err = segjson.Marshal(r.Result)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	buf := make([]byte, 0, len(rawRes)+160)
+	buf = append(buf, `{"result":`...)
+	buf = append(buf, rawRes...)
+
+	if len(r.Logs) > 0 {
+		buf = append(buf, `,"logs":`...)
+		var err error
+		buf, err = segjson.Append(buf, r.Logs, segjson.EscapeHTML)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if r.Offloaded {
+		buf = append(buf, `,"offloaded":true`...)
+	}
+	if r.DryRun {
+		buf = append(buf, `,"dry_run":true`...)
+	}
+	if len(r.DryRunCalls) > 0 {
+		buf = append(buf, `,"dry_run_calls":`...)
+		var err error
+		buf, err = segjson.Append(buf, r.DryRunCalls, segjson.EscapeHTML|segjson.SortMapKeys)
+		if err != nil {
+			return nil, err
+		}
+	}
+	buf = append(buf, `,"upstream_rpcs":`...)
+	buf = strconv.AppendInt(buf, int64(r.UpstreamRPCs), 10)
+	buf = append(buf, `,"cache_hits":`...)
+	buf = strconv.AppendInt(buf, int64(r.CacheHits), 10)
+	buf = append(buf, `,"blob_offloads":`...)
+	buf = strconv.AppendInt(buf, int64(r.BlobOffloads), 10)
+
+	if len(r.InvalidatedServers) > 0 {
+		buf = append(buf, `,"invalidated_servers":`...)
+		var err error
+		buf, err = segjson.Append(buf, r.InvalidatedServers, segjson.EscapeHTML)
+		if err != nil {
+			return nil, err
+		}
+	}
+	buf = append(buf, `,"wall_ms":`...)
+	var err error
+	buf, err = segjson.Append(buf, r.WallMS, 0)
+	if err != nil {
+		return nil, err
+	}
+	buf = append(buf, '}')
+	return buf, nil
 }
 
 type offlineFailure struct {
@@ -161,27 +232,152 @@ type redactedError struct {
 	err error
 }
 
-func (e *redactedError) Error() string { return e.msg }
-func (e *redactedError) Unwrap() error { return e.err }
+func (e *redactedError) Error() string    { return e.msg }
+func (e *redactedError) Unwrap() error    { return e.err }
+func (e *redactedError) IsRedacted() bool { return true }
+
+var _ policy.RedactedError = (*redactedError)(nil)
+
+// serverEntry stores pre-normalized, immutable per-server config inside gatewaySnapshot.
+type serverEntry struct {
+	cfg         manifest.UpstreamServer
+	isMock      bool
+	cacheTTL    time.Duration
+	mutatingSet map[string]struct{}
+	readOnlySet map[string]struct{}
+}
+
+// gatewaySnapshot is an immutable config/policy/redactor/server-map snapshot swapped
+// atomically on NewGateway and ReloadManifest so hot-path reads require zero locks.
+type gatewaySnapshot struct {
+	manifest          *manifest.Manifest
+	policy            *policy.Engine
+	redactor          *policy.Redactor
+	servers           map[string]*serverEntry
+	serversLower      map[string]string
+	sortedServers     []string
+	mockServers       []string
+	effectiveReadOnly bool
+	maxOutputBytes    int
+	sandboxTimeout    time.Duration
+	defaultCacheTTL   time.Duration
+}
+
+func buildGatewaySnapshot(
+	m *manifest.Manifest,
+	pol *policy.Engine,
+	redactor *policy.Redactor,
+	cliReadOnly bool,
+) *gatewaySnapshot {
+	maxOut := m.Gateway.MaxOutputBytes
+	if maxOut <= 0 {
+		maxOut = manifest.DefaultMaxOutputBytes
+	}
+	sandboxTimeout := m.Gateway.SandboxTimeout.Duration()
+	if sandboxTimeout <= 0 {
+		sandboxTimeout = manifest.DefaultSandboxTimeout
+	}
+	defaultTTL := m.Gateway.DefaultCacheTTL.Duration()
+
+	n := len(m.UpstreamServers)
+	servers := make(map[string]*serverEntry, n)
+	serversLower := make(map[string]string, n)
+	sortedServers := make([]string, 0, n)
+	var mockServers []string
+
+	for name, srv := range m.UpstreamServers {
+		if srv == nil {
+			continue
+		}
+		isMock := strings.EqualFold(strings.TrimSpace(srv.Mode), "mock")
+		entry := &serverEntry{
+			cfg:      *srv,
+			isMock:   isMock,
+			cacheTTL: srv.EffectiveCacheTTL(defaultTTL),
+		}
+		if len(srv.MutatingTools) > 0 {
+			set := make(map[string]struct{}, len(srv.MutatingTools))
+			for _, t := range srv.MutatingTools {
+				if norm := normalizeToolOverrideName(name, t); norm != "" {
+					set[norm] = struct{}{}
+				}
+			}
+			entry.mutatingSet = set
+		}
+		if len(srv.ReadOnlyTools) > 0 {
+			set := make(map[string]struct{}, len(srv.ReadOnlyTools))
+			for _, t := range srv.ReadOnlyTools {
+				if norm := normalizeToolOverrideName(name, t); norm != "" {
+					set[norm] = struct{}{}
+				}
+			}
+			entry.readOnlySet = set
+		}
+		servers[name] = entry
+		serversLower[strings.ToLower(name)] = name
+		sortedServers = append(sortedServers, name)
+		if isMock {
+			mockServers = append(mockServers, name)
+		}
+	}
+	sort.Strings(sortedServers)
+	sort.Strings(mockServers)
+
+	return &gatewaySnapshot{
+		manifest:          m,
+		policy:            pol,
+		redactor:          redactor,
+		servers:           servers,
+		serversLower:      serversLower,
+		sortedServers:     sortedServers,
+		mockServers:       mockServers,
+		effectiveReadOnly: cliReadOnly || pol.IsReadOnly(),
+		maxOutputBytes:    maxOut,
+		sandboxTimeout:    sandboxTimeout,
+		defaultCacheTTL:   defaultTTL,
+	}
+}
+
+func (s *gatewaySnapshot) targetServersForSearch(serverFilter string) ([]string, error) {
+	if serverFilter != "" {
+		if _, ok := s.servers[serverFilter]; ok {
+			return []string{serverFilter}, nil
+		}
+		if canon, ok := s.serversLower[strings.ToLower(serverFilter)]; ok {
+			return []string{canon}, nil
+		}
+		return nil, fmt.Errorf("%w: %q", upstream.ErrUnknownServer, serverFilter)
+	}
+	return s.sortedServers, nil
+}
 
 // Gateway is the core Code-Mode MCP runtime uniting lazy upstream multiplexing,
 // BM25 tool discovery, isolated goja JavaScript execution, TTL response caching,
 // SHA-256 blob offloading, policy authorization, secret redaction, and telemetry.
 type Gateway struct {
-	mu              sync.RWMutex
-	manifest        *manifest.Manifest
+	snap atomic.Pointer[gatewaySnapshot]
+
 	pool            *upstream.Pool
 	cache           *cache.ResponseCache
 	blobs           *blobs.Store
 	index           *index.Index
-	policy          *policy.Engine
-	redactor        *policy.Redactor
 	telemetry       *telemetry.Store
 	ownsTelemetry   bool
 	logger          *slog.Logger
-	globalReadOnly  bool
+	cliReadOnly     bool // CLI/option --read-only override; kept separate from manifest policy.read_only
 	offlineCooldown time.Duration
 
+	// Hot-path atomic guards eliminating global mutex acquisition in steady state.
+	offlineCount    atomic.Int32
+	allToolsIndexed atomic.Bool
+	allResIndexed   atomic.Bool
+
+	// Goja bytecode program cache & lazily-activated single-use virgin VM reservoir.
+	progCache programCache
+	vmRes     *vmReservoir
+
+	// mu protects only mutable indexing/cooldown state and serializes ReloadManifest updates.
+	mu             sync.RWMutex
 	indexedServers map[string]bool
 	indexedRes     map[string]bool
 	offlineServers map[string]offlineFailure
@@ -251,22 +447,23 @@ func NewGateway(ctx context.Context, m *manifest.Manifest, opts ...Option) (*Gat
 	idx := index.New()
 	idx.ConfigureFromManifest(cloned)
 
+	initialSnap := buildGatewaySnapshot(cloned, polEngine, redactor, cfg.globalReadOnly)
+
 	gw := &Gateway{
-		manifest:        cloned,
 		cache:           respCache,
 		blobs:           blobStore,
 		index:           idx,
-		policy:          polEngine,
-		redactor:        redactor,
 		telemetry:       telStore,
 		ownsTelemetry:   ownsTel,
 		logger:          cfg.logger,
-		globalReadOnly:  cfg.globalReadOnly || cloned.Policy.ReadOnly,
+		cliReadOnly:     cfg.globalReadOnly,
 		offlineCooldown: cfg.offlineCooldown,
-		indexedServers:  make(map[string]bool),
-		indexedRes:      make(map[string]bool),
+		vmRes:           newVMReservoir(),
+		indexedServers:  make(map[string]bool, len(initialSnap.servers)),
+		indexedRes:      make(map[string]bool, len(initialSnap.servers)),
 		offlineServers:  make(map[string]offlineFailure),
 	}
+	gw.snap.Store(initialSnap)
 
 	poolOpts := make([]upstream.PoolOption, 0, len(cfg.poolOpts)+6)
 	poolOpts = append(poolOpts,
@@ -286,77 +483,128 @@ func NewGateway(ctx context.Context, m *manifest.Manifest, opts ...Option) (*Gat
 	gw.pool = upstream.NewPool(upstream.ServersFromManifest(cloned), poolOpts...)
 
 	// Bootstrap deterministic mock servers into the index immediately (zero live spawns, zero RPCs).
-	gw.bootstrapMockServersLocked(cloned)
+	gw.bootstrapMockServers(initialSnap)
 
 	return gw, nil
 }
 
-func (g *Gateway) bootstrapMockServersLocked(m *manifest.Manifest) {
-	if m == nil || g.pool == nil {
+// bootstrapMockServers populates the BM25 index for all mock servers in snap without holding g.mu
+// during index writes, then updates indexed server bookkeeping briefly under g.mu.
+func (g *Gateway) bootstrapMockServers(snap *gatewaySnapshot) {
+	if snap == nil || g.pool == nil {
 		return
 	}
 	mock := g.pool.Mock()
-	for name, srv := range m.UpstreamServers {
-		if srv == nil || !strings.EqualFold(strings.TrimSpace(srv.Mode), "mock") {
-			continue
-		}
+	bootstrapped := make([]string, 0, len(snap.mockServers))
+	for _, name := range snap.mockServers {
 		if tools := mock.ListTools(name); len(tools) > 0 {
 			g.index.UpsertServerTools(name, tools)
 		}
 		if resources := mock.ListResources(name); len(resources) > 0 {
 			g.index.UpsertServerResources(name, resources)
 		}
-		g.indexedServers[name] = true
-		g.indexedRes[name] = true
+		bootstrapped = append(bootstrapped, name)
 	}
+
+	g.mu.Lock()
+	curSnap := g.snap.Load()
+	for _, name := range bootstrapped {
+		if _, exists := curSnap.servers[name]; exists {
+			g.indexedServers[name] = true
+			g.indexedRes[name] = true
+		}
+	}
+	g.recomputeAllIndexedLocked(curSnap)
+	g.mu.Unlock()
+}
+
+func (g *Gateway) recomputeAllIndexedLocked(snap *gatewaySnapshot) {
+	if snap == nil {
+		snap = g.snap.Load()
+	}
+	allTools := true
+	allRes := true
+	for name := range snap.servers {
+		if !g.indexedServers[name] {
+			allTools = false
+		}
+		if !g.indexedRes[name] {
+			allRes = false
+		}
+		if !allTools && !allRes {
+			break
+		}
+	}
+	g.allToolsIndexed.Store(allTools)
+	g.allResIndexed.Store(allRes)
 }
 
 func (g *Gateway) invalidateServerIndex(server string) {
 	g.mu.Lock()
 	delete(g.indexedServers, server)
 	delete(g.indexedRes, server)
-	delete(g.offlineServers, server)
+	if _, ok := g.offlineServers[server]; ok {
+		delete(g.offlineServers, server)
+		g.offlineCount.Store(int32(len(g.offlineServers)))
+	}
+	g.recomputeAllIndexedLocked(g.snap.Load())
 	g.mu.Unlock()
+}
+
+// ResourceVersion returns a monotonically increasing catalog version counter from the index.
+func (g *Gateway) ResourceVersion() uint64 {
+	if g == nil || g.index == nil {
+		return 0
+	}
+	return g.index.Version()
 }
 
 // RedactString scrubs known secret patterns from s using the active policy redactor.
 func (g *Gateway) RedactString(s string) string {
-	g.mu.RLock()
-	r := g.redactor
-	g.mu.RUnlock()
-	if r == nil {
+	snap := g.snap.Load()
+	if snap == nil || snap.redactor == nil {
 		return s
 	}
-	return r.RedactString(s)
+	return snap.redactor.RedactString(s)
 }
 
 func (g *Gateway) redactError(err error) error {
 	if err == nil {
 		return nil
 	}
-	orig := err.Error()
-	redacted := g.RedactString(orig)
-	if redacted == orig {
+	// Only skip re-redacting when the outermost error directly carries RedactedError,
+	// never via errors.As, so newly wrapped outer messages are always scrubbed.
+	if re, ok := err.(policy.RedactedError); ok && re.IsRedacted() {
 		return err
 	}
+	orig := err.Error()
+	redacted := g.RedactString(orig)
 	return &redactedError{msg: redacted, err: err}
 }
 
 func (g *Gateway) clearOfflineCooldown(server string) {
+	if g.offlineCount.Load() == 0 {
+		return
+	}
 	g.mu.Lock()
-	delete(g.offlineServers, server)
+	if _, ok := g.offlineServers[server]; ok {
+		delete(g.offlineServers, server)
+		g.offlineCount.Store(int32(len(g.offlineServers)))
+	}
 	g.mu.Unlock()
 }
 
 func (g *Gateway) checkOfflineCooldown(server string, now time.Time) (string, bool) {
-	g.mu.RLock()
-	fail, ok := g.offlineServers[server]
-	cooldown := g.offlineCooldown
-	g.mu.RUnlock()
-	if !ok || cooldown <= 0 {
+	if g.offlineCount.Load() == 0 || g.offlineCooldown <= 0 {
 		return "", false
 	}
-	if now.Sub(fail.failedAt) < cooldown {
+	g.mu.RLock()
+	fail, ok := g.offlineServers[server]
+	g.mu.RUnlock()
+	if !ok {
+		return "", false
+	}
+	if now.Sub(fail.failedAt) < g.offlineCooldown {
 		return fail.reason, true
 	}
 	return "", false
@@ -369,6 +617,7 @@ func (g *Gateway) recordOfflineFailure(server string, err error) string {
 		failedAt: time.Now(),
 		reason:   reason,
 	}
+	g.offlineCount.Store(int32(len(g.offlineServers)))
 	g.mu.Unlock()
 	return reason
 }
@@ -389,90 +638,141 @@ func (g *Gateway) SearchTools(ctx context.Context, req SearchToolsRequest) (*Sea
 		limit = maxSearchLimit
 	}
 
+	snap := g.snap.Load()
 	serverFilter := strings.TrimSpace(req.Server)
-	targets, err := g.targetServersForSearch(serverFilter)
+	targets, err := snap.targetServersForSearch(serverFilter)
 	if err != nil {
 		redactedErr := g.redactError(err)
 		g.recordTelemetry(ctx, "search_tools", elapsedMS(start), 0, 0, 0, redactedErr)
 		return nil, redactedErr
 	}
 
-	var (
-		warnMu   sync.Mutex
-		warnings []string
-	)
-	addWarning := func(msg string) {
-		warnMu.Lock()
-		warnings = append(warnings, msg)
-		warnMu.Unlock()
+	var warnings []string
+
+	// Lock-free fast path when every target server is already indexed.
+	needIndexCheck := true
+	if serverFilter == "" {
+		if !req.IncludeResources && g.allToolsIndexed.Load() {
+			needIndexCheck = false
+		} else if req.IncludeResources && g.allToolsIndexed.Load() && g.allResIndexed.Load() {
+			needIndexCheck = false
+		}
 	}
 
-	// Lazily index unindexed servers concurrently; an individual offline server never fails discovery.
-	now := time.Now()
-	eg, egCtx := errgroup.WithContext(ctx)
-	eg.SetLimit(defaultIndexParallel)
-	for _, srvName := range targets {
-		name := srvName
-		eg.Go(func() error {
-			if serverFilter != "" {
-				// Explicit server filter clears cooldown so the caller can probe/recover immediately.
-				g.clearOfflineCooldown(name)
-			} else if reason, inCooldown := g.checkOfflineCooldown(name, now); inCooldown {
-				addWarning(fmt.Sprintf("server %q tools unavailable (cached offline): %s", name, reason))
-				return nil
+	if needIndexCheck {
+		if serverFilter != "" && g.offlineCount.Load() > 0 {
+			// Explicit server filter clears cooldown so the caller can probe/recover immediately.
+			g.clearOfflineCooldown(targets[0])
+		}
+
+		var pending []string
+		g.mu.RLock()
+		for _, name := range targets {
+			if !g.indexedServers[name] || (req.IncludeResources && !g.indexedRes[name]) {
+				pending = append(pending, name)
 			}
-			if idxErr := g.ensureServerIndexed(egCtx, name); idxErr != nil {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				reason := g.recordOfflineFailure(name, idxErr)
-				g.logger.Warn("lazy tool indexing failed for server", "server", name, "err", reason)
-				addWarning(fmt.Sprintf("server %q tools unavailable: %s", name, reason))
-				return nil
-			}
-			g.clearOfflineCooldown(name)
-			if req.IncludeResources {
-				if resErr := g.ensureServerResourcesIndexed(egCtx, name); resErr != nil {
-					if ctx.Err() != nil {
-						return ctx.Err()
+		}
+		g.mu.RUnlock()
+
+		if len(pending) > 0 {
+			now := time.Now()
+			indexOne := func(callCtx context.Context, name string) (string, error) {
+				if serverFilter == "" {
+					if reason, inCooldown := g.checkOfflineCooldown(name, now); inCooldown {
+						return fmt.Sprintf("server %q tools unavailable (cached offline): %s", name, reason), nil
 					}
-					g.logger.Debug("lazy resource indexing skipped for server", "server", name, "err", g.RedactString(resErr.Error()))
 				}
+				if idxErr := g.ensureServerIndexed(callCtx, name); idxErr != nil {
+					if ctx.Err() != nil {
+						return "", ctx.Err()
+					}
+					reason := g.recordOfflineFailure(name, idxErr)
+					g.logger.Warn("lazy tool indexing failed for server", "server", name, "err", reason)
+					return fmt.Sprintf("server %q tools unavailable: %s", name, reason), nil
+				}
+				g.clearOfflineCooldown(name)
+				if req.IncludeResources {
+					if resErr := g.ensureServerResourcesIndexed(callCtx, name); resErr != nil {
+						if ctx.Err() != nil {
+							return "", ctx.Err()
+						}
+						g.logger.Debug("lazy resource indexing skipped for server", "server", name, "err", g.RedactString(resErr.Error()))
+					}
+				}
+				return "", nil
 			}
-			return nil
-		})
-	}
-	if err := eg.Wait(); err != nil {
-		redactedErr := g.redactError(err)
-		g.recordTelemetry(ctx, "search_tools", elapsedMS(start), 0, 0, 0, redactedErr)
-		return nil, redactedErr
-	}
 
-	stats := g.index.Stats()
-	fetchLimit := limit
-	if req.IncludeResources {
-		fetchLimit = max(limit*2, limit+stats.Resources)
-	} else if stats.Resources > 0 {
-		fetchLimit = limit + stats.Resources
-	}
-
-	rawHits := g.index.Search(req.Query, serverFilter, fetchLimit)
-	toolHits := make([]index.SearchHit, 0, min(limit, len(rawHits)))
-	var resourceHits []index.SearchHit
-	for _, h := range rawHits {
-		switch h.Kind {
-		case "tool":
-			if len(toolHits) < limit {
-				toolHits = append(toolHits, h)
-			}
-		case "resource":
-			if req.IncludeResources && len(resourceHits) < limit {
-				resourceHits = append(resourceHits, h)
+			if len(pending) == 1 {
+				warn, idxErr := indexOne(ctx, pending[0])
+				if idxErr != nil {
+					redactedErr := g.redactError(idxErr)
+					g.recordTelemetry(ctx, "search_tools", elapsedMS(start), 0, 0, 0, redactedErr)
+					return nil, redactedErr
+				}
+				if warn != "" {
+					warnings = append(warnings, warn)
+				}
+			} else {
+				var warnMu sync.Mutex
+				eg, egCtx := errgroup.WithContext(ctx)
+				eg.SetLimit(defaultIndexParallel)
+				for _, srvName := range pending {
+					name := srvName
+					eg.Go(func() error {
+						warn, idxErr := indexOne(egCtx, name)
+						if idxErr != nil {
+							return idxErr
+						}
+						if warn != "" {
+							warnMu.Lock()
+							warnings = append(warnings, warn)
+							warnMu.Unlock()
+						}
+						return nil
+					})
+				}
+				if err := eg.Wait(); err != nil {
+					redactedErr := g.redactError(err)
+					g.recordTelemetry(ctx, "search_tools", elapsedMS(start), 0, 0, 0, redactedErr)
+					return nil, redactedErr
+				}
+				if len(warnings) > 1 {
+					sort.Strings(warnings)
+				}
 			}
 		}
 	}
 
-	sort.Strings(warnings)
+	stats := g.index.Stats()
+	var (
+		toolHits     []index.SearchHit
+		resourceHits []index.SearchHit
+	)
+	if !req.IncludeResources {
+		rawHits := g.index.SearchFiltered(req.Query, serverFilter, limit, false)
+		if len(rawHits) == 0 {
+			toolHits = []index.SearchHit{}
+		} else {
+			toolHits = rawHits
+		}
+	} else {
+		fetchLimit := max(limit*2, limit+stats.Resources)
+		rawHits := g.index.SearchFiltered(req.Query, serverFilter, fetchLimit, true)
+		toolHits = make([]index.SearchHit, 0, min(limit, len(rawHits)))
+		for _, h := range rawHits {
+			switch h.Kind {
+			case "tool":
+				if len(toolHits) < limit {
+					toolHits = append(toolHits, h)
+				}
+			case "resource":
+				if len(resourceHits) < limit {
+					resourceHits = append(resourceHits, h)
+				}
+			}
+		}
+	}
+
 	wallMS := elapsedMS(start)
 	res := &SearchToolsResult{
 		Query:      req.Query,
@@ -488,38 +788,20 @@ func (g *Gateway) SearchTools(ctx context.Context, req SearchToolsRequest) (*Sea
 	return res, nil
 }
 
-func (g *Gateway) targetServersForSearch(serverFilter string) ([]string, error) {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-
-	if serverFilter != "" {
-		for name := range g.manifest.UpstreamServers {
-			if strings.EqualFold(name, serverFilter) {
-				return []string{name}, nil
-			}
-		}
-		return nil, fmt.Errorf("%w: %q", upstream.ErrUnknownServer, serverFilter)
-	}
-
-	names := make([]string, 0, len(g.manifest.UpstreamServers))
-	for name, srv := range g.manifest.UpstreamServers {
-		if srv != nil {
-			names = append(names, name)
-		}
-	}
-	sort.Strings(names)
-	return names, nil
-}
-
 func (g *Gateway) ensureServerIndexed(ctx context.Context, server string) error {
+	if g.allToolsIndexed.Load() {
+		if _, exists := g.snap.Load().servers[server]; exists {
+			return nil
+		}
+	}
 	g.mu.RLock()
 	if g.indexedServers[server] {
 		g.mu.RUnlock()
 		return nil
 	}
-	_, exists := g.manifest.UpstreamServers[server]
 	g.mu.RUnlock()
-	if !exists {
+
+	if _, exists := g.snap.Load().servers[server]; !exists {
 		return fmt.Errorf("%w: %q", upstream.ErrUnknownServer, server)
 	}
 
@@ -538,7 +820,11 @@ func (g *Gateway) ensureServerIndexed(ctx context.Context, server string) error 
 
 		g.index.UpsertServerTools(server, tools)
 		g.mu.Lock()
-		g.indexedServers[server] = true
+		curSnap := g.snap.Load()
+		if _, exists := curSnap.servers[server]; exists {
+			g.indexedServers[server] = true
+		}
+		g.recomputeAllIndexedLocked(curSnap)
 		g.mu.Unlock()
 		return nil, nil
 	})
@@ -546,14 +832,19 @@ func (g *Gateway) ensureServerIndexed(ctx context.Context, server string) error 
 }
 
 func (g *Gateway) ensureServerResourcesIndexed(ctx context.Context, server string) error {
+	if g.allResIndexed.Load() {
+		if _, exists := g.snap.Load().servers[server]; exists {
+			return nil
+		}
+	}
 	g.mu.RLock()
 	if g.indexedRes[server] {
 		g.mu.RUnlock()
 		return nil
 	}
-	_, exists := g.manifest.UpstreamServers[server]
 	g.mu.RUnlock()
-	if !exists {
+
+	if _, exists := g.snap.Load().servers[server]; !exists {
 		return fmt.Errorf("%w: %q", upstream.ErrUnknownServer, server)
 	}
 
@@ -572,7 +863,11 @@ func (g *Gateway) ensureServerResourcesIndexed(ctx context.Context, server strin
 
 		g.index.UpsertServerResources(server, resources)
 		g.mu.Lock()
-		g.indexedRes[server] = true
+		curSnap := g.snap.Load()
+		if _, exists := curSnap.servers[server]; exists {
+			g.indexedRes[server] = true
+		}
+		g.recomputeAllIndexedLocked(curSnap)
 		g.mu.Unlock()
 		return nil, nil
 	})
@@ -604,8 +899,10 @@ func (g *Gateway) ReloadManifest(ctx context.Context, next *manifest.Manifest) e
 		return fmt.Errorf("sandbox: compile redactor on reload: %w", err)
 	}
 
+	newSnap := buildGatewaySnapshot(cloned, polEngine, redactor, g.cliReadOnly)
+
 	g.mu.Lock()
-	old := g.manifest
+	old := g.snap.Load().manifest
 
 	var removed []string
 	for name := range old.UpstreamServers {
@@ -614,10 +911,12 @@ func (g *Gateway) ReloadManifest(ctx context.Context, next *manifest.Manifest) e
 		}
 	}
 
-	g.manifest = cloned
-	g.policy = polEngine
-	g.redactor = redactor
+	// Clear fast-path flags before publishing newSnap so concurrent SearchTools never
+	// observes newSnap with stale all-indexed flags.
+	g.allToolsIndexed.Store(false)
+	g.allResIndexed.Store(false)
 	clear(g.offlineServers)
+	g.offlineCount.Store(0)
 
 	for _, name := range removed {
 		delete(g.indexedServers, name)
@@ -631,6 +930,9 @@ func (g *Gateway) ReloadManifest(ctx context.Context, next *manifest.Manifest) e
 			delete(g.indexedRes, name)
 		}
 	}
+
+	g.snap.Store(newSnap)
+	g.recomputeAllIndexedLocked(newSnap)
 	g.mu.Unlock()
 
 	g.pool.SetRedactor(redactor)
@@ -642,9 +944,8 @@ func (g *Gateway) ReloadManifest(ctx context.Context, next *manifest.Manifest) e
 		g.cache.InvalidateServer(name)
 	}
 
-	g.mu.Lock()
-	g.bootstrapMockServersLocked(cloned)
-	g.mu.Unlock()
+	// Bootstrap mock servers outside g.mu.Lock().
+	g.bootstrapMockServers(newSnap)
 
 	return nil
 }
@@ -678,9 +979,17 @@ func (g *Gateway) ListResources(ctx context.Context) ([]upstream.ResourceMeta, e
 	}
 
 	indexed := g.index.AllResources()
-	mockDigest := make(map[string]upstream.ResourceMeta)
-	for _, m := range g.pool.Mock().ResourceMetas("") {
-		mockDigest[m.Server+"\x00"+m.URI] = m
+	if len(indexed) == 0 {
+		return []upstream.ResourceMeta{}, nil
+	}
+
+	mockMetas := g.pool.Mock().ResourceMetas("")
+	var mockDigest map[string]upstream.ResourceMeta
+	if len(mockMetas) > 0 {
+		mockDigest = make(map[string]upstream.ResourceMeta, len(mockMetas))
+		for _, m := range mockMetas {
+			mockDigest[m.Server+"\x00"+m.URI] = m
+		}
 	}
 
 	out := make([]upstream.ResourceMeta, 0, len(indexed))
@@ -692,9 +1001,11 @@ func (g *Gateway) ListResources(ctx context.Context) ([]upstream.ResourceMeta, e
 			Description: r.Description,
 			MimeType:    r.MimeType,
 		}
-		if mm, ok := mockDigest[r.Server+"\x00"+r.URI]; ok {
-			meta.SHA256 = mm.SHA256
-			meta.SizeBytes = mm.SizeBytes
+		if mockDigest != nil {
+			if mm, ok := mockDigest[r.Server+"\x00"+r.URI]; ok {
+				meta.SHA256 = mm.SHA256
+				meta.SizeBytes = mm.SizeBytes
+			}
 		}
 		out = append(out, meta)
 	}
@@ -721,28 +1032,18 @@ func (g *Gateway) ReadResource(ctx context.Context, uri string) ([]byte, string,
 		return data, ref.MimeType, nil
 	}
 
-	// Look up owning server in the index first.
-	for _, r := range g.index.AllResources() {
-		if r.URI == trimmed {
-			data, mt, err := g.pool.ReadResource(ctx, r.Server, trimmed)
-			if err != nil {
-				return nil, "", g.redactError(err)
-			}
-			return data, mt, nil
+	// Look up owning server in the index in O(1).
+	if r, ok := g.index.GetResourceByURI(trimmed); ok {
+		data, mt, err := g.pool.ReadResource(ctx, r.Server, trimmed)
+		if err != nil {
+			return nil, "", g.redactError(err)
 		}
+		return data, mt, nil
 	}
 
-	// Fallback: check configured mock servers.
-	g.mu.RLock()
-	var mockServers []string
-	for name, srv := range g.manifest.UpstreamServers {
-		if srv != nil && strings.EqualFold(strings.TrimSpace(srv.Mode), "mock") {
-			mockServers = append(mockServers, name)
-		}
-	}
-	g.mu.RUnlock()
-	sort.Strings(mockServers)
-	for _, name := range mockServers {
+	// Fallback: check configured mock servers (pre-sorted in immutable snapshot).
+	snap := g.snap.Load()
+	for _, name := range snap.mockServers {
 		if data, mt, err := g.pool.ReadResource(ctx, name, trimmed); err == nil {
 			return data, mt, nil
 		}
@@ -761,55 +1062,59 @@ func (g *Gateway) ExecuteDescription() string {
 	return index.BuildExecuteDescription()
 }
 
-// EstimateTokenFootprint estimates classic upstream tool schema tokens (from indexed tools)
-// versus mcpgw's strictly O(1) 2-tool surface.
-func (g *Gateway) EstimateTokenFootprint() (classicTokens, gatewayTokens int) {
-	// Gateway O(1) 2-tool surface footprint.
-	gwTools := []map[string]any{
-		{
-			"name":        "search_tools",
-			"description": g.SearchToolsDescription(),
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"query":             map[string]any{"type": "string"},
-					"server":            map[string]any{"type": "string"},
-					"limit":             map[string]any{"type": "integer"},
-					"include_resources": map[string]any{"type": "boolean"},
-				},
-				"required": []string{"query"},
-			},
-		},
-		{
-			"name":        "execute",
-			"description": g.ExecuteDescription(),
-			"inputSchema": map[string]any{
-				"type": "object",
-				"properties": map[string]any{
-					"code":       map[string]any{"type": "string"},
-					"dry_run":    map[string]any{"type": "boolean"},
-					"timeout_ms": map[string]any{"type": "integer"},
-				},
-				"required": []string{"code"},
-			},
-		},
-	}
-	if rawGW, err := json.Marshal(gwTools); err == nil {
-		gatewayTokens = (len(rawGW) + 3) / 4
-	}
+var (
+	gatewaySchemaOnce   sync.Once
+	gatewaySchemaTokens int
+)
 
-	allTools := g.index.AllTools()
-	if len(allTools) > 0 {
-		classicPayloads := make([]map[string]any, 0, len(allTools))
-		for _, t := range allTools {
-			classicPayloads = append(classicPayloads, map[string]any{
-				"name":        t.FullName,
-				"description": t.Description,
-				"inputSchema": t.InputSchema,
-			})
+func cachedGatewaySchemaTokens() int {
+	gatewaySchemaOnce.Do(func() {
+		destructiveTrue := true
+		gwTools := []*mcp.Tool{
+			{
+				Name:        "search_tools",
+				Description: index.BuildSearchToolsDescription(),
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query":             map[string]any{"type": "string", "description": "Search query or '*' to browse."},
+						"server":            map[string]any{"type": "string", "description": "Optional server filter."},
+						"limit":             map[string]any{"type": "integer", "description": "Max hits (default 10)."},
+						"include_resources": map[string]any{"type": "boolean", "description": "Also include MCP resources."},
+					},
+					"required": []string{"query"},
+				},
+				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: true, IdempotentHint: true},
+			},
+			{
+				Name:        "execute",
+				Description: index.BuildExecuteDescription(),
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"code":       map[string]any{"type": "string", "description": "JS program calling mcp.<server>.<tool>(args) or mcp.parallel(specs)."},
+						"dry_run":    map[string]any{"type": "boolean", "description": "Preview mutations without calling upstreams."},
+						"timeout_ms": map[string]any{"type": "integer", "description": "Optional timeout in ms."},
+					},
+					"required": []string{"code"},
+				},
+				Annotations: &mcp.ToolAnnotations{ReadOnlyHint: false, DestructiveHint: &destructiveTrue},
+			},
 		}
-		if rawClassic, err := json.Marshal(classicPayloads); err == nil {
-			classicTokens = (len(rawClassic) + 3) / 4
+		if rawGW, err := segjson.Marshal(gwTools); err == nil {
+			gatewaySchemaTokens = (len(rawGW) + 3) / 4
+		}
+	})
+	return gatewaySchemaTokens
+}
+
+// EstimateTokenFootprint estimates classic upstream tool schema tokens (from indexed tools)
+// versus mcpgw's strictly O(1) 2-tool surface in O(1) time with zero allocations.
+func (g *Gateway) EstimateTokenFootprint() (classicTokens, gatewayTokens int) {
+	gatewayTokens = cachedGatewaySchemaTokens()
+	if g != nil && g.index != nil {
+		if classicBytes := g.index.ClassicSchemaBytes(); classicBytes > 0 {
+			classicTokens = (classicBytes + 3) / 4
 		}
 	}
 	return classicTokens, gatewayTokens
@@ -831,7 +1136,11 @@ func (g *Gateway) recordTelemetry(ctx context.Context, tool string, wallMS float
 		GatewaySchemaTokens: gwTok,
 	}
 	if err != nil {
-		ev.Error = g.RedactString(err.Error())
+		if re, ok := err.(policy.RedactedError); ok && re.IsRedacted() {
+			ev.Error = err.Error()
+		} else {
+			ev.Error = g.RedactString(err.Error())
+		}
 	}
 	_ = g.telemetry.Record(ctx, ev)
 }
@@ -850,9 +1159,7 @@ func (g *Gateway) Index() *index.Index { return g.index }
 
 // Policy returns the active tool authorization policy engine.
 func (g *Gateway) Policy() *policy.Engine {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	return g.policy
+	return g.snap.Load().policy
 }
 
 // Telemetry returns the append-only JSONL telemetry store.
@@ -860,22 +1167,21 @@ func (g *Gateway) Telemetry() *telemetry.Store { return g.telemetry }
 
 // Manifest returns a snapshot of the active gateway manifest.
 func (g *Gateway) Manifest() *manifest.Manifest {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	return g.manifest
+	return g.snap.Load().manifest
 }
 
 // GlobalReadOnly reports whether global read-only mode is enforced.
 func (g *Gateway) GlobalReadOnly() bool {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	return g.globalReadOnly || g.policy.IsReadOnly()
+	return g.snap.Load().effectiveReadOnly
 }
 
-// Close shuts down the upstream pool and owned telemetry store cleanly.
+// Close shuts down the VM reservoir, upstream pool, and owned telemetry store cleanly.
 func (g *Gateway) Close() error {
 	var closeErr error
 	g.closeOnce.Do(func() {
+		if g.vmRes != nil {
+			g.vmRes.close()
+		}
 		var errs []error
 		if g.pool != nil {
 			if err := g.pool.Close(); err != nil {
@@ -892,48 +1198,14 @@ func (g *Gateway) Close() error {
 	return closeErr
 }
 
-func (g *Gateway) hasServer(name string) bool {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	_, ok := g.manifest.UpstreamServers[name]
-	return ok
-}
-
-func (g *Gateway) sortedServerNames() []string {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	names := make([]string, 0, len(g.manifest.UpstreamServers))
-	for name := range g.manifest.UpstreamServers {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
-}
-
-func (g *Gateway) serverConfig(server string) (manifest.UpstreamServer, *manifest.Manifest, *policy.Engine, *policy.Redactor, error) {
-	g.mu.RLock()
-	defer g.mu.RUnlock()
-	srv, ok := g.manifest.UpstreamServers[server]
-	if !ok || srv == nil {
-		return manifest.UpstreamServer{}, g.manifest, g.policy, g.redactor, fmt.Errorf("%w: %q", upstream.ErrUnknownServer, server)
-	}
-	return *srv, g.manifest, g.policy, g.redactor, nil
-}
-
-func (g *Gateway) effectiveSandboxTimeout(reqTimeoutMS int) time.Duration {
+func (g *Gateway) effectiveSandboxTimeout(snap *gatewaySnapshot, reqTimeoutMS int) time.Duration {
 	if reqTimeoutMS > 0 {
 		if reqTimeoutMS > maxSandboxTimeoutMS {
 			reqTimeoutMS = maxSandboxTimeoutMS
 		}
 		return time.Duration(reqTimeoutMS) * time.Millisecond
 	}
-	g.mu.RLock()
-	d := g.manifest.Gateway.SandboxTimeout.Duration()
-	g.mu.RUnlock()
-	if d <= 0 {
-		return manifest.DefaultSandboxTimeout
-	}
-	return d
+	return snap.sandboxTimeout
 }
 
 func cloneManifest(src *manifest.Manifest) *manifest.Manifest {

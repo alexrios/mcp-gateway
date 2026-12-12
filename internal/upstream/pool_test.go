@@ -629,3 +629,240 @@ func TestUpstreamStderrSecretsRedacted(t *testing.T) {
 		t.Fatalf("expected redacted upstream stderr line in logs, got: %s", logged)
 	}
 }
+
+func TestSingleflightCallerCancellationDoesNotPoisonCoalescedCaller(t *testing.T) {
+	srv := newHermeticMCPServer(t, "sf-detach")
+
+	var connects atomic.Int64
+	var srvMu sync.Mutex
+	var srvSessions []*mcp.ServerSession
+	dialStarted := make(chan struct{}, 1)
+
+	pool := NewPool(
+		map[string]manifest.UpstreamServer{
+			"slow": {
+				Transport:      "stdio",
+				Mode:           "live",
+				StartupTimeout: manifest.Duration(5 * time.Second),
+			},
+		},
+		WithTransportFactory(func(ctx context.Context, _ string, _ manifest.UpstreamServer) (mcp.Transport, error) {
+			connects.Add(1)
+			select {
+			case dialStarted <- struct{}{}:
+			default:
+			}
+			select {
+			case <-time.After(80 * time.Millisecond):
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			clientT, serverT := mcp.NewInMemoryTransports()
+			ss, err := srv.Connect(context.Background(), serverT, nil)
+			if err != nil {
+				return nil, err
+			}
+			srvMu.Lock()
+			srvSessions = append(srvSessions, ss)
+			srvMu.Unlock()
+			return clientT, nil
+		}),
+	)
+	defer func() {
+		_ = pool.Close()
+		srvMu.Lock()
+		for _, ss := range srvSessions {
+			_ = ss.Close()
+		}
+		srvMu.Unlock()
+	}()
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	defer cancelA()
+
+	errA := make(chan error, 1)
+	errB := make(chan error, 1)
+
+	go func() {
+		_, err := pool.CallTool(ctxA, "slow", "echo_rows", nil)
+		errA <- err
+	}()
+
+	<-dialStarted
+
+	go func() {
+		res, err := pool.CallTool(context.Background(), "slow", "echo_rows", nil)
+		if err == nil && (res == nil || len(res.Content) == 0) {
+			err = errors.New("empty result for caller B")
+		}
+		errB <- err
+	}()
+
+	// Give Caller B a brief moment to join the in-flight singleflight call, then cancel Caller A.
+	time.Sleep(15 * time.Millisecond)
+	cancelStart := time.Now()
+	cancelA()
+
+	if err := <-errA; !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected Caller A to fail with context.Canceled, got: %v", err)
+	}
+	if elapsed := time.Since(cancelStart); elapsed > 40*time.Millisecond {
+		t.Fatalf("expected Caller A to return promptly on cancel, took %s", elapsed)
+	}
+	if err := <-errB; err != nil {
+		t.Fatalf("expected coalesced Caller B to succeed despite Caller A cancel, got: %v", err)
+	}
+	if got := connects.Load(); got != 1 {
+		t.Fatalf("expected singleflight to dial exactly once, got %d", got)
+	}
+}
+
+func TestListAllToolsAndResourcesConcurrentFanOutDeterministic(t *testing.T) {
+	serverNames := []string{"s4", "s1", "s3", "s2"}
+	cfgs := make(map[string]manifest.UpstreamServer, len(serverNames)+1)
+	servers := make(map[string]*mcp.Server, len(serverNames))
+	for _, name := range serverNames {
+		cfgs[name] = manifest.UpstreamServer{Transport: "stdio", Mode: "live", MaxRestarts: intPtr(0)}
+		servers[name] = newHermeticMCPServer(t, name)
+	}
+	cfgs["s_fail"] = manifest.UpstreamServer{Transport: "stdio", Mode: "live", MaxRestarts: intPtr(0)}
+
+	var srvMu sync.Mutex
+	var srvSessions []*mcp.ServerSession
+
+	pool := NewPool(
+		cfgs,
+		WithTransportFactory(func(ctx context.Context, name string, _ manifest.UpstreamServer) (mcp.Transport, error) {
+			time.Sleep(35 * time.Millisecond)
+			if name == "s_fail" {
+				return nil, errors.New("unreachable upstream")
+			}
+			clientT, serverT := mcp.NewInMemoryTransports()
+			ss, err := servers[name].Connect(context.Background(), serverT, nil)
+			if err != nil {
+				return nil, err
+			}
+			srvMu.Lock()
+			srvSessions = append(srvSessions, ss)
+			srvMu.Unlock()
+			return clientT, nil
+		}),
+	)
+	defer func() {
+		_ = pool.Close()
+		srvMu.Lock()
+		for _, ss := range srvSessions {
+			_ = ss.Close()
+		}
+		srvMu.Unlock()
+	}()
+
+	start := time.Now()
+	allTools, err := pool.ListAllTools(context.Background())
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("ListAllTools: %v", err)
+	}
+	// 5 servers * 35ms sequential = 175ms; concurrent fan-out should finish well below 130ms.
+	if elapsed >= 135*time.Millisecond {
+		t.Fatalf("expected concurrent fan-out in ListAllTools (<135ms), took %s", elapsed)
+	}
+	if len(allTools) != 4 {
+		t.Fatalf("expected 4 healthy servers in ListAllTools, got %d (%v)", len(allTools), allTools)
+	}
+
+	resources, err := pool.ListAllResources(context.Background())
+	if err != nil {
+		t.Fatalf("ListAllResources: %v", err)
+	}
+	wantOrder := []string{"s1", "s2", "s3", "s4"}
+	if len(resources) != len(wantOrder) {
+		t.Fatalf("expected %d resources, got %d: %+v", len(wantOrder), len(resources), resources)
+	}
+	for i, wantSrv := range wantOrder {
+		if resources[i].Server != wantSrv {
+			t.Fatalf("resources[%d].Server = %q, want %q (deterministic sorted order)", i, resources[i].Server, wantSrv)
+		}
+	}
+}
+
+func TestBuildHTTPClientWrappingAndEnvResolverFastPath(t *testing.T) {
+	// Plain HTTP client without headers or auth must not wrap transport in headerAuthRoundTripper.
+	plainClient, err := buildHTTPClient(context.Background(), manifest.UpstreamServer{
+		Transport: "http",
+		URL:       "http://127.0.0.1:8080/mcp",
+	}, defaultEnvResolver{})
+	if err != nil {
+		t.Fatalf("buildHTTPClient plain: %v", err)
+	}
+	if _, wrapped := plainClient.Transport.(*headerAuthRoundTripper); wrapped {
+		t.Fatalf("expected plain HTTP client without headers/auth to skip headerAuthRoundTripper wrapper")
+	}
+
+	// Bearer auth client wraps transport and pre-formats Authorization header once.
+	authClient, err := buildHTTPClient(context.Background(), manifest.UpstreamServer{
+		Transport: "http",
+		URL:       "http://127.0.0.1:8080/mcp",
+		Auth: &manifest.AuthConfig{
+			Type:  "bearer",
+			Token: "tok-123",
+		},
+	}, defaultEnvResolver{})
+	if err != nil {
+		t.Fatalf("buildHTTPClient bearer: %v", err)
+	}
+	rt, ok := authClient.Transport.(*headerAuthRoundTripper)
+	if !ok {
+		t.Fatalf("expected *headerAuthRoundTripper for bearer auth, got %T", authClient.Transport)
+	}
+	if rt.authHeader != "Bearer tok-123" {
+		t.Fatalf("expected pre-formatted authHeader 'Bearer tok-123', got %q", rt.authHeader)
+	}
+
+	// defaultEnvResolver fast-path and expansion.
+	t.Setenv("MCPGW_TEST_ENV_VAR", "resolved-val")
+	var r defaultEnvResolver
+	if got, err := r.ResolveString(context.Background(), "plain-value-no-placeholders"); err != nil || got != "plain-value-no-placeholders" {
+		t.Fatalf("ResolveString plain: got (%q, %v)", got, err)
+	}
+	if got, err := r.ResolveString(context.Background(), "prefix-${MCPGW_TEST_ENV_VAR}-suffix"); err != nil || got != "prefix-resolved-val-suffix" {
+		t.Fatalf("ResolveString env: got (%q, %v)", got, err)
+	}
+	if _, err := r.ResolveString(context.Background(), "secret://vault/item"); err == nil {
+		t.Fatalf("expected error for secret:// URI on defaultEnvResolver")
+	}
+}
+
+func TestPoolSetRedactorConcurrentAtomicSwap(t *testing.T) {
+	pool := NewPool(ServersFromManifest(manifest.DefaultManifest()))
+	defer func() { _ = pool.Close() }()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			if i%2 == 0 {
+				pool.SetRedactor(replaceRedactor{secret: "SECRET"})
+			} else {
+				pool.SetRedactor(nil)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			_ = pool.redactString("token=SECRET")
+		}
+	}()
+	wg.Wait()
+
+	pool.SetRedactor(replaceRedactor{secret: "SECRET"})
+	if got := pool.redactString("token=SECRET"); got != "token=[REDACTED]" {
+		t.Fatalf("expected redacted output, got %q", got)
+	}
+	pool.SetRedactor(nil)
+	if got := pool.redactString("token=SECRET"); got != "token=SECRET" {
+		t.Fatalf("expected unredacted output after nil redactor, got %q", got)
+	}
+}

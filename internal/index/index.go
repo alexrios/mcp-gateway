@@ -4,17 +4,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 
 	"github.com/alexrios/mcp-gateway/internal/manifest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	segjson "github.com/segmentio/encoding/json"
 )
 
 const (
 	bm25K1             = 1.5
+	bm25K1Plus1        = bm25K1 + 1.0
 	bm25B              = 0.75
 	maxStubProps       = 8
 	maxStubDescRunes   = 120
@@ -66,19 +70,71 @@ type IndexStats struct {
 	Resources int `json:"resources"`
 }
 
+type posting struct {
+	docID int32
+	tf    float64
+}
+
 type indexedDoc struct {
-	kind     string // "tool" | "resource"
-	server   string
-	name     string
-	tool     ToolEntry
-	resource ResourceEntry
-	tf       map[string]float64
-	docLen   float64
+	kind        string // "tool" | "resource"
+	server      string
+	serverLower string
+	name        string
+	tool        ToolEntry
+	resource    ResourceEntry
+	docLen      float64
+	bm25Norm    float64
 }
 
 type toolAnnotationMeta struct {
 	readOnlyHint    bool
 	destructiveHint bool
+}
+
+type classicToolPayload struct {
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+	Name        string         `json:"name"`
+}
+
+type searchScratch struct {
+	scores      []float64
+	touched     []int32
+	termMatch   []uint32
+	termGen     uint32
+	prefBestTF  []float64
+	prefBestIDF []float64
+	prefTouched []int32
+	topK        []int32
+}
+
+func (sc *searchScratch) ensureSize(n int) {
+	if cap(sc.scores) < n {
+		sc.scores = make([]float64, n)
+		sc.termMatch = make([]uint32, n)
+		sc.prefBestTF = make([]float64, n)
+		sc.prefBestIDF = make([]float64, n)
+		sc.termGen = 0
+		return
+	}
+	prev := len(sc.scores)
+	sc.scores = sc.scores[:n]
+	sc.termMatch = sc.termMatch[:n]
+	sc.prefBestTF = sc.prefBestTF[:n]
+	sc.prefBestIDF = sc.prefBestIDF[:n]
+	if n > prev {
+		clear(sc.scores[prev:n])
+		clear(sc.termMatch[prev:n])
+	}
+}
+
+func (sc *searchScratch) nextGen() uint32 {
+	sc.termGen++
+	if sc.termGen == 0 {
+		clear(sc.termMatch[:cap(sc.termMatch)])
+		sc.termGen = 1
+	}
+	return sc.termGen
 }
 
 // Index is a thread-safe, zero-SQLite, pure-Go BM25 index of upstream MCP tools
@@ -89,26 +145,115 @@ type Index struct {
 	toolLookup        map[string]map[string]ToolEntry          // server -> normalized tool name -> ToolEntry
 	toolAnnotations   map[string]map[string]toolAnnotationMeta // server -> normalized tool name -> raw MCP annotations
 	resourcesByServer map[string][]ResourceEntry
+	resourcesByURI    map[string]ResourceEntry       // O(1) lookup by URI
 	readOnlyOverrides map[string]map[string]struct{} // server -> normalized tool name -> force read-only
 	mutatingOverrides map[string]map[string]struct{} // server -> normalized tool name -> force mutating (highest priority)
+	overrideGen       uint64
 
-	docs   []indexedDoc
-	df     map[string]int
-	avgLen float64
-	dirty  bool
+	serverSchemaBytes    map[string]int
+	totalSchemaElemBytes int
+	totalToolCount       int
+	classicSchemaBytes   atomic.Int64
+	cachedStats          atomic.Pointer[IndexStats]
+
+	version atomic.Uint64
+
+	docs                []indexedDoc
+	postings            map[string][]posting
+	idf                 map[string]float64
+	vocab               []string
+	docsByServerLower   map[string][]int32
+	docsByNameLower     map[string][]int32
+	docsByFullNameLower map[string][]int32
+	avgLen              float64
+	dirty               bool
+
+	scratchPool sync.Pool
 }
 
 // New constructs an empty thread-safe Index.
 func New() *Index {
-	return &Index{
+	idx := &Index{
 		toolsByServer:     make(map[string][]ToolEntry),
 		toolLookup:        make(map[string]map[string]ToolEntry),
 		toolAnnotations:   make(map[string]map[string]toolAnnotationMeta),
 		resourcesByServer: make(map[string][]ResourceEntry),
+		resourcesByURI:    make(map[string]ResourceEntry),
 		readOnlyOverrides: make(map[string]map[string]struct{}),
 		mutatingOverrides: make(map[string]map[string]struct{}),
-		df:                make(map[string]int),
+		serverSchemaBytes: make(map[string]int),
 	}
+	idx.scratchPool = sync.Pool{
+		New: func() any {
+			return &searchScratch{}
+		},
+	}
+	idx.cachedStats.Store(&IndexStats{})
+	return idx
+}
+
+// Version returns a monotonically increasing counter incremented on any index mutation.
+func (idx *Index) Version() uint64 {
+	return idx.version.Load()
+}
+
+// ClassicSchemaBytes returns the O(1) precomputed JSON byte length of the classic
+// tool catalog payload (matching EstimateTokenFootprint's JSON array format).
+// Returns 0 when no tools are indexed.
+func (idx *Index) ClassicSchemaBytes() int {
+	return int(idx.classicSchemaBytes.Load())
+}
+
+func (idx *Index) updateClassicSchemaBytesLocked() {
+	if idx.totalToolCount <= 0 {
+		idx.classicSchemaBytes.Store(0)
+	} else {
+		// JSON array "[elem0,elem1,...]" has 2 brackets + (N-1) commas = N + 1 framing bytes.
+		idx.classicSchemaBytes.Store(int64(1 + idx.totalToolCount + idx.totalSchemaElemBytes))
+	}
+	idx.refreshStatsLocked()
+}
+
+func (idx *Index) refreshStatsLocked() {
+	toolsCount := 0
+	resourcesCount := 0
+	serverCount := len(idx.toolsByServer)
+	for _, list := range idx.toolsByServer {
+		toolsCount += len(list)
+	}
+	for s, list := range idx.resourcesByServer {
+		resourcesCount += len(list)
+		if _, inTools := idx.toolsByServer[s]; !inTools {
+			serverCount++
+		}
+	}
+	idx.cachedStats.Store(&IndexStats{
+		Servers:   serverCount,
+		Tools:     toolsCount,
+		Resources: resourcesCount,
+	})
+}
+
+func computeServerSchemaElemBytes(entries []ToolEntry) int {
+	if len(entries) == 0 {
+		return 0
+	}
+	buf := make([]byte, 0, 512)
+	total := 0
+	for i := range entries {
+		t := &entries[i]
+		payload := classicToolPayload{
+			Description: t.Description,
+			InputSchema: t.InputSchema,
+			Name:        t.FullName,
+		}
+		var err error
+		buf, err = segjson.Append(buf[:0], payload, segjson.EscapeHTML|segjson.SortMapKeys)
+		if err == nil {
+			total += len(buf)
+		}
+	}
+	return total
 }
 
 func buildToolOverrideSet(server string, names []string) map[string]struct{} {
@@ -159,45 +304,55 @@ func (idx *Index) ConfigureFromManifest(m *manifest.Manifest) {
 	if m == nil {
 		return
 	}
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
 
-	clear(idx.readOnlyOverrides)
-	clear(idx.mutatingOverrides)
+	newRO := make(map[string]map[string]struct{}, len(m.UpstreamServers))
+	newMut := make(map[string]map[string]struct{}, len(m.UpstreamServers))
 	for srvName, srv := range m.UpstreamServers {
 		if srv == nil {
 			continue
 		}
 		if set := buildToolOverrideSet(srvName, srv.ReadOnlyTools); set != nil {
-			idx.readOnlyOverrides[srvName] = set
+			newRO[srvName] = set
 		}
 		if set := buildToolOverrideSet(srvName, srv.MutatingTools); set != nil {
-			idx.mutatingOverrides[srvName] = set
+			newMut[srvName] = set
 		}
 	}
+
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	idx.readOnlyOverrides = newRO
+	idx.mutatingOverrides = newMut
+	idx.overrideGen++
 
 	// Re-classify all already-indexed tools from their original annotations + new overrides.
 	for srvName := range idx.toolsByServer {
 		idx.reclassifyServerLocked(srvName)
 	}
 	idx.dirty = true
+	idx.version.Add(1)
 }
 
 // SetServerReadOnlyTools configures explicit read-only tool overrides for server
 // and re-classifies its already-indexed tools from scratch.
 func (idx *Index) SetServerReadOnlyTools(server string, readOnlyTools []string) {
+	set := buildToolOverrideSet(server, readOnlyTools)
+
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	if set := buildToolOverrideSet(server, readOnlyTools); set != nil {
+	if set != nil {
 		idx.readOnlyOverrides[server] = set
 	} else {
 		delete(idx.readOnlyOverrides, server)
 	}
+	idx.overrideGen++
 
 	if _, ok := idx.toolsByServer[server]; ok {
 		idx.reclassifyServerLocked(server)
 		idx.dirty = true
+		idx.version.Add(1)
 	}
 }
 
@@ -205,29 +360,37 @@ func (idx *Index) SetServerReadOnlyTools(server string, readOnlyTools []string) 
 // (highest priority, overriding annotations and heuristics) and re-classifies
 // its already-indexed tools from scratch.
 func (idx *Index) SetServerMutatingTools(server string, mutatingTools []string) {
+	set := buildToolOverrideSet(server, mutatingTools)
+
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
-	if set := buildToolOverrideSet(server, mutatingTools); set != nil {
+	if set != nil {
 		idx.mutatingOverrides[server] = set
 	} else {
 		delete(idx.mutatingOverrides, server)
 	}
+	idx.overrideGen++
 
 	if _, ok := idx.toolsByServer[server]; ok {
 		idx.reclassifyServerLocked(server)
 		idx.dirty = true
+		idx.version.Add(1)
 	}
 }
 
 // UpsertServerTools replaces the indexed tool list for server, auto-classifying
 // read-only/destructive hints and generating crisp TypeScript invocation stubs.
+// Heavy work (schema conversion, classification, stub generation, sorting, and
+// classic schema byte tallying) runs outside the write lock.
 func (idx *Index) UpsertServerTools(server string, tools []*mcp.Tool) {
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-
+	// Snapshot immutable override maps under short read lock.
+	idx.mu.RLock()
 	roOverrides := idx.readOnlyOverrides[server]
 	mutOverrides := idx.mutatingOverrides[server]
+	ovGen := idx.overrideGen
+	idx.mu.RUnlock()
+
 	entries := make([]ToolEntry, 0, len(tools))
 	lookup := make(map[string]ToolEntry, len(tools))
 	annMap := make(map[string]toolAnnotationMeta, len(tools))
@@ -257,27 +420,41 @@ func (idx *Index) UpsertServerTools(server string, tools []*mcp.Tool) {
 		annMap[name] = meta
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].Name < entries[j].Name
+	slices.SortFunc(entries, func(a, b ToolEntry) int {
+		return strings.Compare(a.Name, b.Name)
 	})
+
+	newElemBytes := computeServerSchemaElemBytes(entries)
+
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	oldCount := len(idx.toolsByServer[server])
+	oldBytes := idx.serverSchemaBytes[server]
+	idx.totalToolCount += len(entries) - oldCount
+	idx.totalSchemaElemBytes += newElemBytes - oldBytes
 
 	if len(entries) == 0 {
 		delete(idx.toolsByServer, server)
 		delete(idx.toolLookup, server)
 		delete(idx.toolAnnotations, server)
+		delete(idx.serverSchemaBytes, server)
 	} else {
 		idx.toolsByServer[server] = entries
 		idx.toolLookup[server] = lookup
 		idx.toolAnnotations[server] = annMap
+		idx.serverSchemaBytes[server] = newElemBytes
+		if idx.overrideGen != ovGen {
+			idx.reclassifyServerLocked(server)
+		}
 	}
+	idx.updateClassicSchemaBytesLocked()
 	idx.dirty = true
+	idx.version.Add(1)
 }
 
 // UpsertServerResources replaces the indexed resource list for server.
 func (idx *Index) UpsertServerResources(server string, resources []*mcp.Resource) {
-	idx.mu.Lock()
-	defer idx.mu.Unlock()
-
 	entries := make([]ResourceEntry, 0, len(resources))
 	for _, r := range resources {
 		if r == nil || strings.TrimSpace(r.URI) == "" {
@@ -296,19 +473,33 @@ func (idx *Index) UpsertServerResources(server string, resources []*mcp.Resource
 		})
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].Name != entries[j].Name {
-			return entries[i].Name < entries[j].Name
+	slices.SortFunc(entries, func(a, b ResourceEntry) int {
+		if c := strings.Compare(a.Name, b.Name); c != 0 {
+			return c
 		}
-		return entries[i].URI < entries[j].URI
+		return strings.Compare(a.URI, b.URI)
 	})
+
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+
+	for _, old := range idx.resourcesByServer[server] {
+		if cur, ok := idx.resourcesByURI[old.URI]; ok && cur.Server == server {
+			delete(idx.resourcesByURI, old.URI)
+		}
+	}
 
 	if len(entries) == 0 {
 		delete(idx.resourcesByServer, server)
 	} else {
 		idx.resourcesByServer[server] = entries
+		for _, r := range entries {
+			idx.resourcesByURI[r.URI] = r
+		}
 	}
+	idx.refreshStatsLocked()
 	idx.dirty = true
+	idx.version.Add(1)
 }
 
 // RemoveServer removes all indexed tools and resources belonging to server.
@@ -316,15 +507,30 @@ func (idx *Index) RemoveServer(server string) {
 	idx.mu.Lock()
 	defer idx.mu.Unlock()
 
+	oldCount := len(idx.toolsByServer[server])
+	oldBytes := idx.serverSchemaBytes[server]
+	idx.totalToolCount -= oldCount
+	idx.totalSchemaElemBytes -= oldBytes
+
 	delete(idx.toolsByServer, server)
 	delete(idx.toolLookup, server)
 	delete(idx.toolAnnotations, server)
+	delete(idx.serverSchemaBytes, server)
+
+	for _, old := range idx.resourcesByServer[server] {
+		if cur, ok := idx.resourcesByURI[old.URI]; ok && cur.Server == server {
+			delete(idx.resourcesByURI, old.URI)
+		}
+	}
 	delete(idx.resourcesByServer, server)
+
+	idx.updateClassicSchemaBytesLocked()
 	idx.dirty = true
+	idx.version.Add(1)
 }
 
-// GetTool looks up a single tool by server and tool name (accepting both bare
-// "list_issues" and legacy prefixed "github__list_issues" forms).
+// GetTool looks up a single tool by server and tool name (accepting bare
+// "list_issues", "github__list_issues", and "github.list_issues" forms).
 func (idx *Index) GetTool(server, tool string) (ToolEntry, bool) {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
@@ -341,6 +547,14 @@ func (idx *Index) GetTool(server, tool string) (ToolEntry, bool) {
 		return entry, true
 	}
 	return ToolEntry{}, false
+}
+
+// GetResourceByURI performs an O(1) lookup for an indexed upstream resource by URI.
+func (idx *Index) GetResourceByURI(uri string) (ResourceEntry, bool) {
+	idx.mu.RLock()
+	entry, ok := idx.resourcesByURI[uri]
+	idx.mu.RUnlock()
+	return entry, ok
 }
 
 // ListServers returns sorted server names currently represented in the index.
@@ -383,12 +597,17 @@ func (idx *Index) AllTools() []ToolEntry {
 	defer idx.mu.RUnlock()
 
 	servers := make([]string, 0, len(idx.toolsByServer))
-	for s := range idx.toolsByServer {
+	total := 0
+	for s, list := range idx.toolsByServer {
 		servers = append(servers, s)
+		total += len(list)
+	}
+	if total == 0 {
+		return nil
 	}
 	sort.Strings(servers)
 
-	var out []ToolEntry
+	out := make([]ToolEntry, 0, total)
 	for _, s := range servers {
 		out = append(out, idx.toolsByServer[s]...)
 	}
@@ -401,49 +620,42 @@ func (idx *Index) AllResources() []ResourceEntry {
 	defer idx.mu.RUnlock()
 
 	servers := make([]string, 0, len(idx.resourcesByServer))
-	for s := range idx.resourcesByServer {
+	total := 0
+	for s, list := range idx.resourcesByServer {
 		servers = append(servers, s)
+		total += len(list)
+	}
+	if total == 0 {
+		return nil
 	}
 	sort.Strings(servers)
 
-	var out []ResourceEntry
+	out := make([]ResourceEntry, 0, total)
 	for _, s := range servers {
 		out = append(out, idx.resourcesByServer[s]...)
 	}
 	return out
 }
 
-// Stats returns counts of distinct indexed servers, tools, and resources.
+// Stats returns counts of distinct indexed servers, tools, and resources in O(1).
 func (idx *Index) Stats() IndexStats {
-	idx.mu.RLock()
-	defer idx.mu.RUnlock()
-
-	servers := make(map[string]struct{}, len(idx.toolsByServer)+len(idx.resourcesByServer))
-	toolsCount := 0
-	for s, list := range idx.toolsByServer {
-		if len(list) > 0 {
-			servers[s] = struct{}{}
-			toolsCount += len(list)
-		}
+	if st := idx.cachedStats.Load(); st != nil {
+		return *st
 	}
-	resourcesCount := 0
-	for s, list := range idx.resourcesByServer {
-		if len(list) > 0 {
-			servers[s] = struct{}{}
-			resourcesCount += len(list)
-		}
-	}
-	return IndexStats{
-		Servers:   len(servers),
-		Tools:     toolsCount,
-		Resources: resourcesCount,
-	}
+	return IndexStats{}
 }
 
 // Search ranks indexed tools and resources using pure-Go Okapi BM25 with Unicode
 // case-folding and PT-BR/EN diacritic stripping. An empty or "*" query lists top
 // entries deterministically (optionally filtered by serverFilter).
 func (idx *Index) Search(query, serverFilter string, limit int) []SearchHit {
+	return idx.SearchFiltered(query, serverFilter, limit, true)
+}
+
+// SearchFiltered ranks indexed tools (and optionally resources when includeResources
+// is true) using an inverted Okapi BM25 index with deterministic binary-search prefix
+// fallback, Unicode case-folding, and PT-BR/EN diacritic stripping.
+func (idx *Index) SearchFiltered(query, server string, limit int, includeResources bool) []SearchHit {
 	if limit <= 0 {
 		limit = 10
 	}
@@ -453,18 +665,23 @@ func (idx *Index) Search(query, serverFilter string, limit int) []SearchHit {
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 
-	if len(idx.docs) == 0 {
+	nDocs := len(idx.docs)
+	if nDocs == 0 {
 		return nil
 	}
 
-	srvFilter := strings.ToLower(strings.TrimSpace(serverFilter))
+	srvFilter := strings.ToLower(strings.TrimSpace(server))
 	qTrim := strings.TrimSpace(query)
 
 	// Browse mode: empty query or "*" returns entries in deterministic order.
 	if qTrim == "" || qTrim == "*" {
-		hits := make([]SearchHit, 0, min(limit, len(idx.docs)))
-		for _, doc := range idx.docs {
-			if srvFilter != "" && strings.ToLower(doc.server) != srvFilter {
+		hits := make([]SearchHit, 0, min(limit, nDocs))
+		for i := range idx.docs {
+			doc := &idx.docs[i]
+			if !includeResources && doc.kind != "tool" {
+				continue
+			}
+			if srvFilter != "" && doc.serverLower != srvFilter {
 				continue
 			}
 			hits = append(hits, docToSearchHit(doc, 1.0))
@@ -475,87 +692,263 @@ func (idx *Index) Search(query, serverFilter string, limit int) []SearchHit {
 		return hits
 	}
 
-	qTokens := tokenize(qTrim)
+	var qStack [16]string
+	qTokens := tokenizeAppend(qStack[:0], qTrim)
 	if len(qTokens) == 0 {
 		return nil
 	}
-	// Deduplicate query tokens while preserving order.
-	seenQ := make(map[string]struct{}, len(qTokens))
-	uniqueQ := make([]string, 0, len(qTokens))
-	for _, qt := range qTokens {
-		if _, ok := seenQ[qt]; !ok {
-			seenQ[qt] = struct{}{}
-			uniqueQ = append(uniqueQ, qt)
+
+	// Deduplicate query tokens while preserving order (avoid map allocation for small queries).
+	var uniqueQ []string
+	if len(qTokens) <= 16 {
+		uniqueQ = qTokens[:0]
+		for _, qt := range qTokens {
+			dup := false
+			for _, u := range uniqueQ {
+				if u == qt {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				uniqueQ = append(uniqueQ, qt)
+			}
+		}
+	} else {
+		seenQ := make(map[string]struct{}, len(qTokens))
+		uniqueQ = make([]string, 0, len(qTokens))
+		for _, qt := range qTokens {
+			if _, ok := seenQ[qt]; !ok {
+				seenQ[qt] = struct{}{}
+				uniqueQ = append(uniqueQ, qt)
+			}
 		}
 	}
 
-	nDocs := float64(len(idx.docs))
-	avgLen := idx.avgLen
-	if avgLen <= 0 {
-		avgLen = 1.0
-	}
+	sc := idx.scratchPool.Get().(*searchScratch)
+	sc.ensureSize(nDocs)
+	defer func() {
+		for _, docID := range sc.touched {
+			sc.scores[docID] = 0
+		}
+		sc.touched = sc.touched[:0]
+		sc.prefTouched = sc.prefTouched[:0]
+		idx.scratchPool.Put(sc)
+	}()
 
-	var scored []SearchHit
-	for _, doc := range idx.docs {
-		if srvFilter != "" && strings.ToLower(doc.server) != srvFilter {
-			continue
+	docs := idx.docs
+	scores := sc.scores
+	termMatch := sc.termMatch
+
+	for _, qt := range uniqueQ {
+		exactGen := sc.nextGen()
+
+		// 1. Exact inverted-index postings lookup.
+		if plist := idx.postings[qt]; len(plist) > 0 {
+			idf := idx.idf[qt]
+			for _, p := range plist {
+				docID := p.docID
+				doc := &docs[docID]
+				if !includeResources && doc.kind != "tool" {
+					continue
+				}
+				if srvFilter != "" && doc.serverLower != srvFilter {
+					continue
+				}
+				termMatch[docID] = exactGen
+				add := idf * ((p.tf * bm25K1Plus1) / (p.tf + doc.bm25Norm))
+				if scores[docID] == 0 {
+					sc.touched = append(sc.touched, docID)
+				}
+				scores[docID] += add
+			}
 		}
 
-		var score float64
-		for _, qt := range uniqueQ {
-			tf := doc.tf[qt]
-			df := idx.df[qt]
-
-			// Prefix fallback for partial/inflected tokens (e.g. "issue" -> "issues", "transcrib" -> "transcribe").
-			if tf == 0 && len(qt) >= 3 {
-				for term, termTF := range doc.tf {
-					if strings.HasPrefix(term, qt) || (len(term) >= 4 && strings.HasPrefix(qt, term)) {
-						// Discount partial prefix match slightly relative to exact match.
-						if termTF*0.75 > tf {
-							tf = termTF * 0.75
-							if d := idx.df[term]; d > df {
-								df = d
-							}
-						}
+		// 2. Deterministic prefix fallback for partial/inflected tokens (len >= 3):
+		//    (a) indexed terms that are proper prefixes of qt (len(term) >= 4)
+		//    (b) indexed terms starting with qt via O(log V) binary search on sorted vocab
+		if len(qt) >= 3 {
+			prefGen := sc.nextGen()
+			considerPrefixTerm := func(term string) {
+				plist := idx.postings[term]
+				if len(plist) == 0 {
+					return
+				}
+				idf := idx.idf[term]
+				for _, p := range plist {
+					docID := p.docID
+					if termMatch[docID] == exactGen {
+						continue
+					}
+					doc := &docs[docID]
+					if !includeResources && doc.kind != "tool" {
+						continue
+					}
+					if srvFilter != "" && doc.serverLower != srvFilter {
+						continue
+					}
+					discTF := p.tf * 0.75
+					if termMatch[docID] != prefGen {
+						termMatch[docID] = prefGen
+						sc.prefBestTF[docID] = discTF
+						sc.prefBestIDF[docID] = idf
+						sc.prefTouched = append(sc.prefTouched, docID)
+					} else if discTF > sc.prefBestTF[docID] || (discTF == sc.prefBestTF[docID] && idf > sc.prefBestIDF[docID]) {
+						sc.prefBestTF[docID] = discTF
+						sc.prefBestIDF[docID] = idf
 					}
 				}
 			}
 
-			if tf <= 0 {
+			// (a) Shorter vocabulary terms of length >= 4 that are prefixes of qt.
+			for l := 4; l < len(qt); l++ {
+				considerPrefixTerm(qt[:l])
+			}
+
+			// (b) Vocabulary terms starting with qt (strictly longer than qt; exact qt already scored).
+			start := sort.SearchStrings(idx.vocab, qt)
+			for i := start; i < len(idx.vocab); i++ {
+				term := idx.vocab[i]
+				if !strings.HasPrefix(term, qt) {
+					break
+				}
+				if term == qt {
+					continue
+				}
+				considerPrefixTerm(term)
+			}
+
+			for _, docID := range sc.prefTouched {
+				tf := sc.prefBestTF[docID]
+				idf := sc.prefBestIDF[docID]
+				doc := &docs[docID]
+				add := idf * ((tf * bm25K1Plus1) / (tf + doc.bm25Norm))
+				if scores[docID] == 0 {
+					sc.touched = append(sc.touched, docID)
+				}
+				scores[docID] += add
+			}
+			sc.prefTouched = sc.prefTouched[:0]
+		}
+	}
+
+	// 3. Hoisted exact server / name / full_name boost via O(1) lookup maps.
+	normQ := normalizeText(qTrim)
+	boostGen := sc.nextGen()
+	applyBoost := func(docIDs []int32, boost float64) {
+		for _, docID := range docIDs {
+			if termMatch[docID] == boostGen {
 				continue
 			}
-			idf := math.Log(1.0 + (nDocs-float64(df)+0.5)/(float64(df)+0.5))
-			denom := tf + bm25K1*(1.0-bm25B+bm25B*(doc.docLen/avgLen))
-			score += idf * ((tf * (bm25K1 + 1.0)) / denom)
-		}
-
-		// Boost exact server or full_name substring match.
-		normQ := normalizeText(qTrim)
-		if strings.EqualFold(doc.server, normQ) || strings.EqualFold(doc.name, normQ) {
-			score += 2.0
-		} else if doc.kind == "tool" && strings.EqualFold(doc.tool.FullName, normQ) {
-			score += 3.0
-		}
-
-		if score > 0 {
-			scored = append(scored, docToSearchHit(doc, score))
+			doc := &docs[docID]
+			if !includeResources && doc.kind != "tool" {
+				continue
+			}
+			if srvFilter != "" && doc.serverLower != srvFilter {
+				continue
+			}
+			termMatch[docID] = boostGen
+			if scores[docID] == 0 {
+				sc.touched = append(sc.touched, docID)
+			}
+			scores[docID] += boost
 		}
 	}
-
-	sort.Slice(scored, func(i, j int) bool {
-		if scored[i].Score != scored[j].Score {
-			return scored[i].Score > scored[j].Score
-		}
-		if scored[i].Server != scored[j].Server {
-			return scored[i].Server < scored[j].Server
-		}
-		return scored[i].Name < scored[j].Name
-	})
-
-	if len(scored) > limit {
-		scored = scored[:limit]
+	if ids := idx.docsByServerLower[normQ]; len(ids) > 0 {
+		applyBoost(ids, 2.0)
 	}
-	return scored
+	if ids := idx.docsByNameLower[normQ]; len(ids) > 0 {
+		applyBoost(ids, 2.0)
+	}
+	if ids := idx.docsByFullNameLower[normQ]; len(ids) > 0 {
+		applyBoost(ids, 3.0)
+	}
+
+	if len(sc.touched) == 0 {
+		return nil
+	}
+
+	// Better-than comparator: returns true if doc a ranks strictly ahead of doc b.
+	better := func(a, b int32) bool {
+		sa, sb := scores[a], scores[b]
+		if sa != sb {
+			return sa > sb
+		}
+		da, db := &docs[a], &docs[b]
+		if da.server != db.server {
+			return da.server < db.server
+		}
+		return da.name < db.name
+	}
+
+	var topIDs []int32
+	if len(sc.touched) > limit*2 && limit <= 128 {
+		// O(M log K) min-heap partial top-K selection avoids full O(M log M) sort on broad queries.
+		if cap(sc.topK) < limit {
+			sc.topK = make([]int32, limit)
+		} else {
+			sc.topK = sc.topK[:limit]
+		}
+		heap := sc.topK
+		copy(heap, sc.touched[:limit])
+		siftDown := func(i int) {
+			for {
+				l := 2*i + 1
+				if l >= limit {
+					return
+				}
+				worst := l
+				if r := l + 1; r < limit && better(heap[worst], heap[r]) {
+					worst = r
+				}
+				if !better(heap[i], heap[worst]) {
+					return
+				}
+				heap[i], heap[worst] = heap[worst], heap[i]
+				i = worst
+			}
+		}
+		for i := limit/2 - 1; i >= 0; i-- {
+			siftDown(i)
+		}
+		for _, docID := range sc.touched[limit:] {
+			// Fast rejection: single float compare avoids tie-break checks on ~95% of candidates.
+			if scores[docID] < scores[heap[0]] {
+				continue
+			}
+			if better(docID, heap[0]) {
+				heap[0] = docID
+				siftDown(0)
+			}
+		}
+		slices.SortFunc(heap, func(a, b int32) int {
+			if better(a, b) {
+				return -1
+			}
+			if better(b, a) {
+				return 1
+			}
+			return 0
+		})
+		topIDs = heap
+	} else {
+		slices.SortFunc(sc.touched, func(a, b int32) int {
+			if better(a, b) {
+				return -1
+			}
+			if better(b, a) {
+				return 1
+			}
+			return 0
+		})
+		topIDs = sc.touched[:min(limit, len(sc.touched))]
+	}
+
+	hits := make([]SearchHit, len(topIDs))
+	for i, docID := range topIDs {
+		hits[i] = docToSearchHit(&docs[docID], scores[docID])
+	}
+	return hits
 }
 
 func (idx *Index) ensureBuilt() {
@@ -572,17 +965,16 @@ func (idx *Index) ensureBuilt() {
 		return
 	}
 
-	var docs []indexedDoc
-	df := make(map[string]int)
-	var totalLen float64
-
-	// Deterministic server order.
+	// Deterministic server order and precomputed capacity.
 	srvSet := make(map[string]struct{}, len(idx.toolsByServer)+len(idx.resourcesByServer))
-	for s := range idx.toolsByServer {
+	totalDocs := 0
+	for s, list := range idx.toolsByServer {
 		srvSet[s] = struct{}{}
+		totalDocs += len(list)
 	}
-	for s := range idx.resourcesByServer {
+	for s, list := range idx.resourcesByServer {
 		srvSet[s] = struct{}{}
+		totalDocs += len(list)
 	}
 	servers := make([]string, 0, len(srvSet))
 	for s := range srvSet {
@@ -590,53 +982,97 @@ func (idx *Index) ensureBuilt() {
 	}
 	sort.Strings(servers)
 
+	docs := make([]indexedDoc, 0, totalDocs)
+	postings := make(map[string][]posting, totalDocs*4)
+	docsByServerLower := make(map[string][]int32, len(servers))
+	docsByNameLower := make(map[string][]int32, totalDocs)
+	docsByFullNameLower := make(map[string][]int32, totalDocs)
+	tfScratch := make(map[string]float64, 32)
+	var totalLen float64
+
 	for _, s := range servers {
+		sLower := strings.ToLower(s)
 		for _, tool := range idx.toolsByServer[s] {
-			tf, dLen := buildToolTermFreqs(tool)
-			for tok := range tf {
-				df[tok]++
+			clear(tfScratch)
+			dLen := fillToolTermFreqs(tool, tfScratch)
+			docID := int32(len(docs))
+			for tok, w := range tfScratch {
+				postings[tok] = append(postings[tok], posting{docID: docID, tf: w})
 			}
 			totalLen += dLen
 			docs = append(docs, indexedDoc{
-				kind:   "tool",
-				server: tool.Server,
-				name:   tool.Name,
-				tool:   tool,
-				tf:     tf,
-				docLen: dLen,
+				kind:        "tool",
+				server:      tool.Server,
+				serverLower: sLower,
+				name:        tool.Name,
+				tool:        tool,
+				docLen:      dLen,
 			})
+			docsByServerLower[sLower] = append(docsByServerLower[sLower], docID)
+			nLower := strings.ToLower(tool.Name)
+			docsByNameLower[nLower] = append(docsByNameLower[nLower], docID)
+			fnLower := strings.ToLower(tool.FullName)
+			docsByFullNameLower[fnLower] = append(docsByFullNameLower[fnLower], docID)
 		}
 		for _, res := range idx.resourcesByServer[s] {
-			tf, dLen := buildResourceTermFreqs(res)
-			for tok := range tf {
-				df[tok]++
+			clear(tfScratch)
+			dLen := fillResourceTermFreqs(res, tfScratch)
+			docID := int32(len(docs))
+			for tok, w := range tfScratch {
+				postings[tok] = append(postings[tok], posting{docID: docID, tf: w})
 			}
 			totalLen += dLen
 			docs = append(docs, indexedDoc{
-				kind:     "resource",
-				server:   res.Server,
-				name:     res.Name,
-				resource: res,
-				tf:       tf,
-				docLen:   dLen,
+				kind:        "resource",
+				server:      res.Server,
+				serverLower: sLower,
+				name:        res.Name,
+				resource:    res,
+				docLen:      dLen,
 			})
+			docsByServerLower[sLower] = append(docsByServerLower[sLower], docID)
+			nLower := strings.ToLower(res.Name)
+			docsByNameLower[nLower] = append(docsByNameLower[nLower], docID)
 		}
 	}
 
-	idx.docs = docs
-	idx.df = df
+	var avgLen float64
 	if len(docs) > 0 {
-		idx.avgLen = totalLen / float64(len(docs))
-	} else {
-		idx.avgLen = 0
+		avgLen = totalLen / float64(len(docs))
 	}
+	normAvgLen := avgLen
+	if normAvgLen <= 0 {
+		normAvgLen = 1.0
+	}
+	for i := range docs {
+		docs[i].bm25Norm = bm25K1 * (1.0 - bm25B + bm25B*(docs[i].docLen/normAvgLen))
+	}
+
+	nDocsF := float64(len(docs))
+	vocab := make([]string, 0, len(postings))
+	idf := make(map[string]float64, len(postings))
+	for tok, plist := range postings {
+		vocab = append(vocab, tok)
+		df := float64(len(plist))
+		idf[tok] = math.Log(1.0 + (nDocsF-df+0.5)/(df+0.5))
+	}
+	slices.Sort(vocab)
+
+	idx.docs = docs
+	idx.postings = postings
+	idx.idf = idf
+	idx.vocab = vocab
+	idx.docsByServerLower = docsByServerLower
+	idx.docsByNameLower = docsByNameLower
+	idx.docsByFullNameLower = docsByFullNameLower
+	idx.avgLen = avgLen
 	idx.dirty = false
 }
 
-func buildToolTermFreqs(t ToolEntry) (map[string]float64, float64) {
-	tf := make(map[string]float64)
+func fillToolTermFreqs(t ToolEntry, tf map[string]float64) float64 {
+	var tokBuf [32]string
 	addWeighted := func(s string, weight float64) {
-		for _, tok := range tokenize(s) {
+		for _, tok := range tokenizeAppend(tokBuf[:0], s) {
 			tf[tok] += weight
 		}
 	}
@@ -660,13 +1096,13 @@ func buildToolTermFreqs(t ToolEntry) (map[string]float64, float64) {
 	for _, w := range tf {
 		docLen += w
 	}
-	return tf, docLen
+	return docLen
 }
 
-func buildResourceTermFreqs(r ResourceEntry) (map[string]float64, float64) {
-	tf := make(map[string]float64)
+func fillResourceTermFreqs(r ResourceEntry, tf map[string]float64) float64 {
+	var tokBuf [32]string
 	addWeighted := func(s string, weight float64) {
-		for _, tok := range tokenize(s) {
+		for _, tok := range tokenizeAppend(tokBuf[:0], s) {
 			tf[tok] += weight
 		}
 	}
@@ -679,10 +1115,10 @@ func buildResourceTermFreqs(r ResourceEntry) (map[string]float64, float64) {
 	for _, w := range tf {
 		docLen += w
 	}
-	return tf, docLen
+	return docLen
 }
 
-func docToSearchHit(doc indexedDoc, score float64) SearchHit {
+func docToSearchHit(doc *indexedDoc, score float64) SearchHit {
 	if doc.kind == "tool" {
 		t := doc.tool
 		return SearchHit{
@@ -711,22 +1147,21 @@ func docToSearchHit(doc indexedDoc, score float64) SearchHit {
 }
 
 // BuildSearchToolsDescription returns the strictly O(1) tool description for search_tools.
-// Combined with BuildExecuteDescription, total schema overhead stays fixed (~250-350 tokens)
+// Combined with BuildExecuteDescription, total schema overhead stays fixed and compact
 // regardless of whether 5 or 5,000 upstream tools are indexed.
 func BuildSearchToolsDescription() string {
-	return "Search indexed upstream MCP tools and resources using BM25 full-text ranking (supports PT-BR/EN, diacritic-insensitive). " +
-		"Returns compact TypeScript stubs (server.tool({params}) // [read-only|mutating] description) and resource URIs. " +
-		"Pass query=\"*\" with an optional server filter to browse tools on a specific server. Call this first to discover tool names before running execute."
+	return "Discover indexed upstream MCP tools and resources before calling execute. " +
+		"Returns compact TS stubs (server.tool({params}) // [read-only|mutating]) and URIs. " +
+		"Use query=\"*\" with optional server to browse."
 }
 
 // BuildExecuteDescription returns the strictly O(1) tool description for execute.
 // Combined with BuildSearchToolsDescription, total schema overhead stays strictly O(1).
 func BuildExecuteDescription() string {
-	return "Execute a sandboxed JavaScript program that calls discovered upstream MCP tools directly via mcp.<server>.<tool>(args) " +
-		"and reads upstream resources via resources.read(server, uri) or cached blobs via blobs.read(path). " +
-		"Chain multiple tool calls, filter/join/aggregate data in JS, and return a compact JSON result (large outputs/binaries offload automatically to blobs). " +
-		"Read-only calls are TTL-cached; mutating calls automatically invalidate their server's cache. " +
-		"Set dry_run: true to preview mutating calls without side effects."
+	return "Run sandboxed JS calling upstream tools via mcp.<server>.<tool>(args), mcp.call(server, tool, args), " +
+		"or concurrent mcp.parallel([{call, args}]). Read resources via resources.read(server, uri) and blobs via " +
+		"blobs.read(path) / blobs.readJSON(path). Filter/aggregate in JS and return compact JSON; large outputs offload to blobs. " +
+		"Set dry_run: true to preview mutations."
 }
 
 var (
@@ -775,7 +1210,76 @@ func extractToolAnnotationMeta(tool *mcp.Tool) toolAnnotationMeta {
 }
 
 func extractToolNameTokens(raw string) []string {
-	var tokens []string
+	tokens := make([]string, 0, 4)
+	tokStart := -1
+	hasUpper := false
+	prevLower := false
+
+	flush := func(end int) {
+		if tokStart < 0 {
+			return
+		}
+		n := end - tokStart
+		if n > 0 {
+			if !hasUpper {
+				tokens = append(tokens, raw[tokStart:end])
+			} else {
+				var stackBuf [64]byte
+				var dst []byte
+				if n <= len(stackBuf) {
+					dst = stackBuf[:n]
+				} else {
+					dst = make([]byte, n)
+				}
+				for j := 0; j < n; j++ {
+					b := raw[tokStart+j]
+					if b >= 'A' && b <= 'Z' {
+						b += 'a' - 'A'
+					}
+					dst[j] = b
+				}
+				tokens = append(tokens, string(dst))
+			}
+		}
+		tokStart = -1
+		hasUpper = false
+	}
+
+	for i := 0; i < len(raw); i++ {
+		b := raw[i]
+		if b >= 0x80 {
+			return extractToolNameTokensUnicode(raw)
+		}
+		if b >= 'a' && b <= 'z' {
+			if tokStart < 0 {
+				tokStart = i
+			}
+			prevLower = true
+		} else if b >= 'A' && b <= 'Z' {
+			if prevLower {
+				flush(i)
+			}
+			if tokStart < 0 {
+				tokStart = i
+			}
+			hasUpper = true
+			prevLower = false
+		} else if b >= '0' && b <= '9' {
+			if tokStart < 0 {
+				tokStart = i
+			}
+			prevLower = false
+		} else {
+			flush(i)
+			prevLower = false
+		}
+	}
+	flush(len(raw))
+	return tokens
+}
+
+func extractToolNameTokensUnicode(raw string) []string {
+	tokens := make([]string, 0, 4)
 	var cur strings.Builder
 	flush := func() {
 		if cur.Len() > 0 {
@@ -866,12 +1370,15 @@ func classifyTool(normName string, meta toolAnnotationMeta, readOnlyOverrides, m
 	return false, destructive
 }
 
+// normalizeToolName strips leading "server__" or "server." prefixes consistently.
 func normalizeToolName(server, raw string) string {
 	s := strings.TrimSpace(raw)
 	if server != "" {
-		prefix := server + "__"
-		if strings.HasPrefix(s, prefix) && len(s) > len(prefix) {
-			s = s[len(prefix):]
+		n := len(server)
+		if len(s) > n+2 && strings.EqualFold(s[:n], server) && s[n] == '_' && s[n+1] == '_' {
+			s = s[n+2:]
+		} else if len(s) > n+1 && strings.EqualFold(s[:n], server) && s[n] == '.' {
+			s = s[n+1:]
 		}
 	}
 	return s
@@ -879,6 +1386,7 @@ func normalizeToolName(server, raw string) string {
 
 func generateTSStub(entry ToolEntry) string {
 	var b strings.Builder
+	b.Grow(len(entry.FullName) + len(entry.Description) + 32)
 	b.WriteString(entry.FullName)
 	b.WriteByte('(')
 
@@ -1027,21 +1535,21 @@ func schemaToMap(schema any) map[string]any {
 		return v
 	case json.RawMessage:
 		var m map[string]any
-		if json.Unmarshal(v, &m) == nil {
+		if segjson.Unmarshal(v, &m) == nil {
 			return m
 		}
 	case []byte:
 		var m map[string]any
-		if json.Unmarshal(v, &m) == nil {
+		if segjson.Unmarshal(v, &m) == nil {
 			return m
 		}
 	default:
-		b, err := json.Marshal(v)
+		b, err := segjson.Marshal(v)
 		if err != nil {
 			return nil
 		}
 		var m map[string]any
-		if json.Unmarshal(b, &m) == nil {
+		if segjson.Unmarshal(b, &m) == nil {
 			return m
 		}
 	}
@@ -1052,14 +1560,110 @@ func schemaToMap(schema any) map[string]any {
 // stripping PT-BR/EN diacritics (including unicode.Mn combining marks) and
 // splitting camelCase / snake_case / punctuation boundaries.
 func tokenize(s string) []string {
-	var tokens []string
+	if len(s) == 0 {
+		return nil
+	}
+	tokens := tokenizeAppend(make([]string, 0, min(len(s)/4+1, 16)), s)
+	if len(tokens) == 0 {
+		return nil
+	}
+	return tokens
+}
+
+func appendTokenASCII(dst []string, s string, start, end int, hasUpper bool) []string {
+	n := end - start
+	if n < 2 && !(n == 1 && s[start] >= '0' && s[start] <= '9') {
+		return dst
+	}
+	if !hasUpper {
+		return append(dst, s[start:end])
+	}
+	var stackBuf [64]byte
+	var buf []byte
+	if n <= len(stackBuf) {
+		buf = stackBuf[:n]
+	} else {
+		buf = make([]byte, n)
+	}
+	for j := 0; j < n; j++ {
+		c := s[start+j]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		buf[j] = c
+	}
+	return append(dst, string(buf))
+}
+
+// tokenizeAppend appends normalized tokens from s onto dst, allowing callers
+// to supply a stack-backed slice for zero-allocation query tokenization.
+func tokenizeAppend(dst []string, s string) []string {
+	if len(s) == 0 {
+		return dst
+	}
+
+	startLen := len(dst)
+	tokStart := -1
+	hasUpper := false
+	prevLower := false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return tokenizeUnicodeAppend(dst[:startLen], s)
+		}
+		if c >= 'a' && c <= 'z' {
+			if tokStart < 0 {
+				tokStart = i
+			}
+			prevLower = true
+		} else if c >= 'A' && c <= 'Z' {
+			if prevLower && tokStart >= 0 {
+				dst = appendTokenASCII(dst, s, tokStart, i, hasUpper)
+				tokStart = -1
+				hasUpper = false
+			}
+			if tokStart < 0 {
+				tokStart = i
+			}
+			hasUpper = true
+			prevLower = false
+		} else if c >= '0' && c <= '9' {
+			if tokStart < 0 {
+				tokStart = i
+			}
+			prevLower = false
+		} else {
+			if tokStart >= 0 {
+				dst = appendTokenASCII(dst, s, tokStart, i, hasUpper)
+				tokStart = -1
+				hasUpper = false
+			}
+			prevLower = false
+		}
+	}
+	if tokStart >= 0 {
+		dst = appendTokenASCII(dst, s, tokStart, len(s), hasUpper)
+	}
+	return dst
+}
+
+func tokenizeUnicode(s string) []string {
+	tokens := tokenizeUnicodeAppend(make([]string, 0, min(len(s)/4+1, 16)), s)
+	if len(tokens) == 0 {
+		return nil
+	}
+	return tokens
+}
+
+func tokenizeUnicodeAppend(dst []string, s string) []string {
 	var cur strings.Builder
 
 	flush := func() {
 		if cur.Len() > 0 {
 			tok := cur.String()
 			if len(tok) >= 2 || (len(tok) == 1 && tok[0] >= '0' && tok[0] <= '9') {
-				tokens = append(tokens, tok)
+				dst = append(dst, tok)
 			}
 			cur.Reset()
 		}
@@ -1084,10 +1688,37 @@ func tokenize(s string) []string {
 		}
 	}
 	flush()
-	return tokens
+	return dst
 }
 
 func normalizeText(s string) string {
+	// Fast ASCII path: return s directly with 0 allocations if already lowercase ASCII.
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return normalizeTextUnicode(s)
+		}
+		if c >= 'A' && c <= 'Z' {
+			buf := make([]byte, len(s))
+			copy(buf, s[:i])
+			buf[i] = c + ('a' - 'A')
+			for j := i + 1; j < len(s); j++ {
+				b := s[j]
+				if b >= 0x80 {
+					return normalizeTextUnicode(s)
+				}
+				if b >= 'A' && b <= 'Z' {
+					b += 'a' - 'A'
+				}
+				buf[j] = b
+			}
+			return string(buf)
+		}
+	}
+	return s
+}
+
+func normalizeTextUnicode(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range s {

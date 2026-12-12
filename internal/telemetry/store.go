@@ -2,21 +2,36 @@ package telemetry
 
 import (
 	"bufio"
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	segjson "github.com/segmentio/encoding/json"
 )
 
-// DefaultMaxFileBytes is the default active JSONL size cap before rotation (50 MiB).
-const DefaultMaxFileBytes int64 = 50 << 20
+const (
+	// DefaultMaxFileBytes is the default active JSONL size cap before rotation (50 MiB).
+	DefaultMaxFileBytes int64 = 50 << 20
+
+	// writeChannelCap buffers async file writes off the request critical path.
+	writeChannelCap = 2048
+
+	// maxMemoryEvents bounds retained events in ":memory:" mode to prevent unbounded RAM growth.
+	maxMemoryEvents = 100_000
+
+	// maxTrackedLatencies caps stored latency samples for O(1) incremental Summary while
+	// preserving exact nearest-rank P50/P95 for up to 100,000 events.
+	maxTrackedLatencies = 100_000
+)
 
 // ErrStoreClosed is returned when operations are attempted on a closed telemetry Store.
 var ErrStoreClosed = errors.New("telemetry: store is closed")
@@ -52,19 +67,178 @@ type StatsSummary struct {
 	CallsByTool              map[string]int64 `json:"calls_by_tool,omitempty"`
 }
 
+type writeReq struct {
+	ev       Event
+	isFlush  bool
+	needSeed bool
+	done     chan error // buffered (cap 1) when caller waits for completion
+}
+
+type summaryAgg struct {
+	mu                       sync.Mutex
+	totalCalls               int64
+	totalUpstreamRPCs        int64
+	cacheHits                int64
+	blobOffloads             int64
+	totalClassicSchemaTokens int64
+	totalGatewaySchemaTokens int64
+	errorCount               int64
+	totalWall                float64
+	callsByTool              map[string]int64
+
+	latencies []float64
+	latSorted bool
+	cachedP50 float64
+	cachedP95 float64
+	rngState  uint64
+}
+
+func newSummaryAgg() summaryAgg {
+	return summaryAgg{
+		callsByTool: make(map[string]int64, 4),
+		rngState:    0x9e3779b97f4a7c15,
+	}
+}
+
+func (a *summaryAgg) nextRand() uint64 {
+	x := a.rngState
+	x ^= x >> 12
+	x ^= x << 25
+	x ^= x >> 27
+	a.rngState = x
+	return x * 2685821657736338717
+}
+
+func (a *summaryAgg) addLocked(ev Event) {
+	a.totalCalls++
+	a.totalUpstreamRPCs += int64(ev.UpstreamRPCs)
+	a.cacheHits += int64(ev.CacheHits)
+	a.blobOffloads += int64(ev.BlobOffloads)
+	a.totalClassicSchemaTokens += int64(ev.ClassicSchemaTokens)
+	a.totalGatewaySchemaTokens += int64(ev.GatewaySchemaTokens)
+	if ev.Error != "" {
+		a.errorCount++
+	}
+	a.callsByTool[ev.Tool]++
+	a.totalWall += ev.WallMS
+
+	if len(a.latencies) < maxTrackedLatencies {
+		a.latencies = append(a.latencies, ev.WallMS)
+		a.latSorted = false
+	} else {
+		slot := int(a.nextRand() % uint64(a.totalCalls))
+		if slot < maxTrackedLatencies {
+			a.latencies[slot] = ev.WallMS
+			a.latSorted = false
+		}
+	}
+}
+
+func (a *summaryAgg) addEvent(ev Event) {
+	a.mu.Lock()
+	a.addLocked(ev)
+	a.mu.Unlock()
+}
+
+func (a *summaryAgg) addBatch(events []Event) {
+	a.mu.Lock()
+	for i := range events {
+		a.addLocked(events[i])
+	}
+	a.mu.Unlock()
+}
+
+func (a *summaryAgg) resetLocked() {
+	a.totalCalls = 0
+	a.totalUpstreamRPCs = 0
+	a.cacheHits = 0
+	a.blobOffloads = 0
+	a.totalClassicSchemaTokens = 0
+	a.totalGatewaySchemaTokens = 0
+	a.errorCount = 0
+	a.totalWall = 0
+	clear(a.callsByTool)
+	a.latencies = a.latencies[:0]
+	a.latSorted = false
+	a.cachedP50 = 0
+	a.cachedP95 = 0
+	a.rngState = 0x9e3779b97f4a7c15
+}
+
+func (a *summaryAgg) snapshot() StatsSummary {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	calls := make(map[string]int64, len(a.callsByTool))
+	for k, v := range a.callsByTool {
+		calls[k] = v
+	}
+
+	summary := StatsSummary{
+		Since:                    time.Time{},
+		TotalCalls:               a.totalCalls,
+		TotalUpstreamRPCs:        a.totalUpstreamRPCs,
+		CacheHits:                a.cacheHits,
+		BlobOffloads:             a.blobOffloads,
+		TotalClassicSchemaTokens: a.totalClassicSchemaTokens,
+		TotalGatewaySchemaTokens: a.totalGatewaySchemaTokens,
+		ErrorCount:               a.errorCount,
+		CallsByTool:              calls,
+	}
+
+	if summary.TotalClassicSchemaTokens > summary.TotalGatewaySchemaTokens {
+		summary.TokensSaved = summary.TotalClassicSchemaTokens - summary.TotalGatewaySchemaTokens
+	}
+	if summary.TotalClassicSchemaTokens > 0 {
+		summary.TokensSavedPct = (float64(summary.TokensSaved) / float64(summary.TotalClassicSchemaTokens)) * 100.0
+	}
+
+	if summary.TotalCalls == 0 {
+		return summary
+	}
+
+	summary.AvgWallMS = a.totalWall / float64(summary.TotalCalls)
+	if !a.latSorted {
+		slices.Sort(a.latencies)
+		a.cachedP50 = percentileNearestRank(a.latencies, 0.50)
+		a.cachedP95 = percentileNearestRank(a.latencies, 0.95)
+		a.latSorted = true
+	}
+	summary.P50WallMS = a.cachedP50
+	summary.P95WallMS = a.cachedP95
+	return summary
+}
+
 // Store persists and aggregates gateway telemetry events in an append-only JSONL file
 // with automatic size-based rotation (or in memory when opened with "" or ":memory:").
-// Safe for concurrent use; Summary stream-parses outside the write lock so it never
-// blocks concurrent Record calls.
+// Safe for concurrent use: file-backed Record enqueues onto an async single-writer
+// buffered channel with batch writes, while Summary(ctx, time.Time{}) serves from an
+// incremental in-memory aggregator in O(1) after a flush barrier.
 type Store struct {
-	mu           sync.RWMutex
 	path         string
 	inMemory     bool
-	file         *os.File
-	curSize      int64
 	maxFileBytes int64
-	memEvents    []Event
-	closed       bool
+
+	sendMu sync.RWMutex
+	closed bool
+
+	// File-backed async writer state (file and curSize are owned exclusively by writerLoop).
+	file          *os.File
+	curSize       int64
+	approxSize    atomic.Int64
+	pendingWrites atomic.Int64
+	aggSeeded     atomic.Bool
+	writeCh       chan writeReq
+	writerDone    chan struct{}
+	closeErr      error
+
+	// In-memory bounded ring buffer (for ":memory:" mode).
+	memMu      sync.RWMutex
+	memEvents  []Event
+	memHead    int
+	memWrapped bool
+
+	agg summaryAgg
 }
 
 // Open opens (or creates) an append-only JSONL telemetry store at path using
@@ -87,11 +261,14 @@ func OpenWithMaxBytes(path string, maxBytes int64) (*Store, error) {
 		return nil, fmt.Errorf("telemetry: expand path %q: %w", path, err)
 	}
 	if resolved == "" || resolved == ":memory:" {
-		return &Store{
+		s := &Store{
 			path:         ":memory:",
 			inMemory:     true,
 			maxFileBytes: maxBytes,
-		}, nil
+			agg:          newSummaryAgg(),
+		}
+		s.aggSeeded.Store(true)
+		return s, nil
 	}
 
 	dir := filepath.Dir(resolved)
@@ -114,13 +291,26 @@ func OpenWithMaxBytes(path string, maxBytes int64) (*Store, error) {
 	if st, err := f.Stat(); err == nil {
 		curSize = st.Size()
 	}
+	backupNonEmpty := false
+	if st, err := os.Stat(resolved + ".1"); err == nil && st.Size() > 0 {
+		backupNonEmpty = true
+	}
 
-	return &Store{
+	s := &Store{
 		path:         resolved,
 		file:         f,
 		curSize:      curSize,
 		maxFileBytes: maxBytes,
-	}, nil
+		writeCh:      make(chan writeReq, writeChannelCap),
+		writerDone:   make(chan struct{}),
+		agg:          newSummaryAgg(),
+	}
+	s.approxSize.Store(curSize)
+	if curSize == 0 && !backupNonEmpty {
+		s.aggSeeded.Store(true)
+	}
+	go s.writerLoop()
+	return s, nil
 }
 
 // Record appends a telemetry event to the JSONL store, rotating to <path>.1
@@ -140,43 +330,193 @@ func (s *Store) Record(ctx context.Context, ev Event) error {
 		ev.Timestamp = ev.Timestamp.UTC()
 	}
 
-	var line []byte
-	if !s.inMemory {
-		var err error
-		line, err = json.Marshal(ev)
-		if err != nil {
-			return fmt.Errorf("telemetry: marshal event: %w", err)
-		}
-		line = append(line, '\n')
-	}
-
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	if s.closed {
-		return ErrStoreClosed
+	if math.IsNaN(ev.WallMS) || math.IsInf(ev.WallMS, 0) {
+		return fmt.Errorf("telemetry: marshal event: invalid wall_ms %v", ev.WallMS)
 	}
 
 	if s.inMemory {
-		s.memEvents = append(s.memEvents, ev)
+		s.sendMu.RLock()
+		if s.closed {
+			s.sendMu.RUnlock()
+			return ErrStoreClosed
+		}
+		s.memMu.Lock()
+		if len(s.memEvents) < maxMemoryEvents {
+			s.memEvents = append(s.memEvents, ev)
+			s.agg.addEvent(ev)
+		} else {
+			s.memEvents[s.memHead] = ev
+			s.memHead = (s.memHead + 1) % maxMemoryEvents
+			s.memWrapped = true
+		}
+		s.memMu.Unlock()
+		s.sendMu.RUnlock()
 		return nil
 	}
 
-	if s.maxFileBytes > 0 && s.curSize > 0 && s.curSize+int64(len(line)) > s.maxFileBytes {
-		if err := s.rotateLocked(); err != nil {
-			return err
+	var doneCh chan error
+	if s.maxFileBytes > 0 {
+		// Conservative line-length estimate so imminent rotations complete synchronously
+		// while >99.99% of writes remain completely non-blocking async enqueues.
+		estLen := int64(260 + len(ev.Tool) + len(ev.Error))
+		if s.approxSize.Add(estLen) > s.maxFileBytes {
+			doneCh = make(chan error, 1)
 		}
 	}
 
-	n, err := s.file.Write(line)
-	s.curSize += int64(n)
-	if err != nil {
-		return fmt.Errorf("telemetry: write event: %w", err)
+	s.sendMu.RLock()
+	if s.closed {
+		s.sendMu.RUnlock()
+		return ErrStoreClosed
+	}
+	s.pendingWrites.Add(1)
+	req := writeReq{
+		ev:   ev,
+		done: doneCh,
+	}
+	select {
+	case s.writeCh <- req:
+		s.sendMu.RUnlock()
+	case <-ctx.Done():
+		s.pendingWrites.Add(-1)
+		s.sendMu.RUnlock()
+		return ctx.Err()
+	}
+
+	if doneCh != nil {
+		select {
+		case err := <-doneCh:
+			return err
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 	}
 	return nil
 }
 
-func (s *Store) rotateLocked() error {
+func (s *Store) writerLoop() {
+	defer close(s.writerDone)
+
+	batchBuf := make([]byte, 0, 16*1024)
+	lineBuf := make([]byte, 0, 512)
+	pendingAgg := make([]Event, 0, 64)
+	var pendingCount int64
+
+	flushBatch := func() error {
+		var writeErr error
+		if len(batchBuf) > 0 && s.file != nil {
+			n, err := s.file.Write(batchBuf)
+			s.curSize += int64(n)
+			if err != nil {
+				writeErr = fmt.Errorf("telemetry: write event: %w", err)
+			}
+			batchBuf = batchBuf[:0]
+		}
+		if len(pendingAgg) > 0 {
+			if s.aggSeeded.Load() {
+				s.agg.addBatch(pendingAgg)
+			}
+			pendingAgg = pendingAgg[:0]
+		}
+		if pendingCount > 0 {
+			s.pendingWrites.Add(-pendingCount)
+			pendingCount = 0
+		}
+		return writeErr
+	}
+
+	processReq := func(req writeReq) {
+		if req.isFlush {
+			err := flushBatch()
+			if err == nil && req.needSeed && !s.aggSeeded.Load() {
+				err = s.seedAggFromDiskLocked()
+			}
+			if req.done != nil {
+				req.done <- err
+			}
+			return
+		}
+
+		var err error
+		lineBuf, err = segjson.Append(lineBuf[:0], req.ev, segjson.EscapeHTML)
+		if err != nil {
+			s.pendingWrites.Add(-1)
+			if req.done != nil {
+				req.done <- fmt.Errorf("telemetry: marshal event: %w", err)
+			}
+			return
+		}
+		lineBuf = append(lineBuf, '\n')
+
+		if s.maxFileBytes > 0 && (s.curSize+int64(len(batchBuf))) > 0 &&
+			s.curSize+int64(len(batchBuf))+int64(len(lineBuf)) > s.maxFileBytes {
+			if flushErr := flushBatch(); flushErr != nil && err == nil {
+				err = flushErr
+			}
+			if rotErr := s.rotateWriter(); rotErr != nil && err == nil {
+				err = rotErr
+			}
+		}
+
+		if err == nil {
+			batchBuf = append(batchBuf, lineBuf...)
+			pendingAgg = append(pendingAgg, req.ev)
+			pendingCount++
+		} else {
+			s.pendingWrites.Add(-1)
+		}
+
+		if req.done != nil {
+			flushErr := flushBatch()
+			if err == nil {
+				err = flushErr
+			}
+			s.approxSize.Store(s.curSize)
+			req.done <- err
+		} else if len(batchBuf) >= 32*1024 {
+			_ = flushBatch()
+		}
+	}
+
+	for req := range s.writeCh {
+		processReq(req)
+	drain:
+		for {
+			select {
+			case next, ok := <-s.writeCh:
+				if !ok {
+					break drain
+				}
+				processReq(next)
+			default:
+				break drain
+			}
+		}
+		_ = flushBatch()
+	}
+
+	_ = flushBatch()
+	if s.file != nil {
+		s.closeErr = s.file.Close()
+		s.file = nil
+	}
+}
+
+func (s *Store) seedAggFromDiskLocked() error {
+	s.agg.mu.Lock()
+	s.agg.resetLocked()
+	err := streamJSONLWithBackup(context.Background(), s.path, func(ev Event) {
+		s.agg.addLocked(ev)
+	})
+	s.agg.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	s.aggSeeded.Store(true)
+	return nil
+}
+
+func (s *Store) rotateWriter() error {
 	if s.file != nil {
 		if err := s.file.Close(); err != nil {
 			return fmt.Errorf("telemetry: close before rotate: %w", err)
@@ -203,9 +543,32 @@ func (s *Store) rotateLocked() error {
 	return nil
 }
 
+func (s *Store) flushBarrier(ctx context.Context, needSeed bool) error {
+	done := make(chan error, 1)
+	s.sendMu.RLock()
+	if s.closed {
+		s.sendMu.RUnlock()
+		return ErrStoreClosed
+	}
+	select {
+	case s.writeCh <- writeReq{isFlush: true, needSeed: needSeed, done: done}:
+		s.sendMu.RUnlock()
+	case <-ctx.Done():
+		s.sendMu.RUnlock()
+		return ctx.Err()
+	}
+
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 // Summary aggregates telemetry metrics for all events with timestamp >= since.
-// Pass a zero time.Time to aggregate across all recorded events.
-// File parsing runs outside the store lock so Summary never blocks concurrent Record calls.
+// Pass a zero time.Time to aggregate across all recorded events in O(1) via the
+// incremental in-memory aggregator (flushing any pending async writes first).
 func (s *Store) Summary(ctx context.Context, since time.Time) (StatsSummary, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -214,33 +577,73 @@ func (s *Store) Summary(ctx context.Context, since time.Time) (StatsSummary, err
 		return StatsSummary{}, err
 	}
 
-	s.mu.RLock()
+	s.sendMu.RLock()
 	if s.closed {
-		s.mu.RUnlock()
+		s.sendMu.RUnlock()
 		return StatsSummary{}, ErrStoreClosed
 	}
-	inMemory := s.inMemory
-	path := s.path
-	var memSnapshot []Event
-	if inMemory && len(s.memEvents) > 0 {
-		memSnapshot = make([]Event, len(s.memEvents))
-		copy(memSnapshot, s.memEvents)
+	s.sendMu.RUnlock()
+
+	// Fast O(1) path for all-time summaries (e.g. GET /metrics).
+	if since.IsZero() {
+		if s.inMemory {
+			s.memMu.RLock()
+			wrapped := s.memWrapped
+			var memSnapshot []Event
+			if wrapped {
+				memSnapshot = make([]Event, len(s.memEvents))
+				n := copy(memSnapshot, s.memEvents[s.memHead:])
+				copy(memSnapshot[n:], s.memEvents[:s.memHead])
+			}
+			s.memMu.RUnlock()
+			if !wrapped {
+				return s.agg.snapshot(), nil
+			}
+			return summarizeSlice(ctx, time.Time{}, memSnapshot)
+		}
+
+		if !s.aggSeeded.Load() || s.pendingWrites.Load() > 0 {
+			if err := s.flushBarrier(ctx, true); err != nil {
+				return StatsSummary{}, err
+			}
+		}
+		return s.agg.snapshot(), nil
 	}
-	s.mu.RUnlock()
+
+	// Windowed summary (non-zero since).
+	if s.inMemory {
+		s.memMu.RLock()
+		var memSnapshot []Event
+		if len(s.memEvents) > 0 {
+			memSnapshot = make([]Event, len(s.memEvents))
+			if s.memWrapped {
+				n := copy(memSnapshot, s.memEvents[s.memHead:])
+				copy(memSnapshot[n:], s.memEvents[:s.memHead])
+			} else {
+				copy(memSnapshot, s.memEvents)
+			}
+		}
+		s.memMu.RUnlock()
+		return summarizeSlice(ctx, since, memSnapshot)
+	}
+
+	// Ensure all previously recorded async events are persisted before scanning files.
+	if s.pendingWrites.Load() > 0 {
+		if err := s.flushBarrier(ctx, false); err != nil {
+			return StatsSummary{}, err
+		}
+	}
 
 	summary := StatsSummary{
 		Since:       since,
-		CallsByTool: make(map[string]int64),
+		CallsByTool: make(map[string]int64, 4),
 	}
-
-	hasSince := !since.IsZero()
 	sinceUTC := since.UTC()
-
 	var totalWall float64
-	var latencies []float64
+	latencies := make([]float64, 0, 256)
 
 	accumulate := func(ev Event) {
-		if hasSince && ev.Timestamp.UTC().Before(sinceUTC) {
+		if ev.Timestamp.UTC().Before(sinceUTC) {
 			return
 		}
 		summary.TotalCalls++
@@ -257,50 +660,85 @@ func (s *Store) Summary(ctx context.Context, since time.Time) (StatsSummary, err
 		latencies = append(latencies, ev.WallMS)
 	}
 
-	if inMemory {
-		latencies = make([]float64, 0, len(memSnapshot))
-		for _, ev := range memSnapshot {
+	if err := streamJSONLWithBackup(ctx, s.path, accumulate); err != nil {
+		return StatsSummary{}, err
+	}
+
+	finalizeSummary(&summary, totalWall, latencies)
+	return summary, nil
+}
+
+func summarizeSlice(ctx context.Context, since time.Time, events []Event) (StatsSummary, error) {
+	summary := StatsSummary{
+		Since:       since,
+		CallsByTool: make(map[string]int64, 4),
+	}
+	hasSince := !since.IsZero()
+	sinceUTC := since.UTC()
+	var totalWall float64
+	latencies := make([]float64, 0, len(events))
+
+	for i := range events {
+		if i&255 == 0 {
 			if err := ctx.Err(); err != nil {
 				return StatsSummary{}, err
 			}
-			accumulate(ev)
 		}
-	} else {
-		if err := streamJSONLWithBackup(ctx, path, accumulate); err != nil {
-			return StatsSummary{}, err
+		ev := events[i]
+		if hasSince && ev.Timestamp.UTC().Before(sinceUTC) {
+			continue
 		}
+		summary.TotalCalls++
+		summary.TotalUpstreamRPCs += int64(ev.UpstreamRPCs)
+		summary.CacheHits += int64(ev.CacheHits)
+		summary.BlobOffloads += int64(ev.BlobOffloads)
+		summary.TotalClassicSchemaTokens += int64(ev.ClassicSchemaTokens)
+		summary.TotalGatewaySchemaTokens += int64(ev.GatewaySchemaTokens)
+		if ev.Error != "" {
+			summary.ErrorCount++
+		}
+		summary.CallsByTool[ev.Tool]++
+		totalWall += ev.WallMS
+		latencies = append(latencies, ev.WallMS)
 	}
 
+	finalizeSummary(&summary, totalWall, latencies)
+	return summary, nil
+}
+
+func finalizeSummary(summary *StatsSummary, totalWall float64, latencies []float64) {
 	if summary.TotalClassicSchemaTokens > summary.TotalGatewaySchemaTokens {
 		summary.TokensSaved = summary.TotalClassicSchemaTokens - summary.TotalGatewaySchemaTokens
 	}
 	if summary.TotalClassicSchemaTokens > 0 {
 		summary.TokensSavedPct = (float64(summary.TokensSaved) / float64(summary.TotalClassicSchemaTokens)) * 100.0
 	}
-
 	if summary.TotalCalls == 0 {
-		return summary, nil
+		return
 	}
-
 	summary.AvgWallMS = totalWall / float64(summary.TotalCalls)
-	sort.Float64s(latencies)
+	slices.Sort(latencies)
 	summary.P50WallMS = percentileNearestRank(latencies, 0.50)
 	summary.P95WallMS = percentileNearestRank(latencies, 0.95)
-	return summary, nil
 }
 
-// Close closes the underlying JSONL file handle. Safe to call multiple times.
+// Close flushes all pending async writes and closes the underlying JSONL file handle.
+// Safe to call multiple times.
 func (s *Store) Close() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.sendMu.Lock()
 	if s.closed {
+		s.sendMu.Unlock()
 		return nil
 	}
 	s.closed = true
-	if s.file != nil {
-		err := s.file.Close()
-		s.file = nil
-		return err
+	if !s.inMemory {
+		close(s.writeCh)
+	}
+	s.sendMu.Unlock()
+
+	if !s.inMemory {
+		<-s.writerDone
+		return s.closeErr
 	}
 	return nil
 }
@@ -350,12 +788,13 @@ func scanJSONLFile(ctx context.Context, f *os.File, path string, fn func(Event))
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		raw := bytes.TrimSpace(scanner.Bytes())
+		if len(raw) == 0 {
 			continue
 		}
 		var ev Event
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		rem, err := segjson.Parse(raw, &ev, 0)
+		if err != nil || len(bytes.TrimSpace(rem)) != 0 {
 			// Skip malformed/partial trailing line cleanly without failing Summary.
 			continue
 		}

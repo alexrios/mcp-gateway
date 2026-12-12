@@ -857,3 +857,681 @@ func TestExecutePerCallReadOnlyEnforcement(t *testing.T) {
 		t.Fatalf("expected sibling RW mutation to succeed, got res=%+v err=%v", rwRes, err)
 	}
 }
+
+func TestExecuteCOWMutationIsolationAndJSFidelity(t *testing.T) {
+	gw := newTestGateway(t)
+	ctx := context.Background()
+
+	var fetchCalls atomic.Int32
+	gw.Pool().Mock().RegisterToolHandler("github__list_issues", func(ctx context.Context, args map[string]any) (*mcp.CallToolResult, error) {
+		fetchCalls.Add(1)
+		if args["mode"] == "large" {
+			big := make([]map[string]any, 600)
+			for i := range big {
+				big[i] = map[string]any{"idx": i, "val": fmt.Sprintf("orig-%d", i)}
+			}
+			raw, _ := json.Marshal(big)
+			return &mcp.CallToolResult{
+				Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}},
+			}, nil
+		}
+		payload := map[string]any{
+			"meta": map[string]any{
+				"tag":    "orig",
+				"nested": map[string]any{"count": 1},
+			},
+			"items": []any{
+				map[string]any{"id": 3, "name": "c"},
+				map[string]any{"id": 1, "name": "a"},
+				map[string]any{"id": 2, "name": "b"},
+			},
+			"nums":  []any{30, 10, 20},
+			"extra": "keep",
+		}
+		raw, _ := json.Marshal(payload)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}},
+		}, nil
+	})
+
+	// 1. Prime cache (cold RPC).
+	coldRes, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `return mcp.github.list_issues({ mode: "rich" });`,
+	})
+	if err != nil {
+		t.Fatalf("cold execute failed: %v", err)
+	}
+	if coldRes.UpstreamRPCs != 1 || coldRes.CacheHits != 0 {
+		t.Fatalf("expected 1 cold RPC, got rpcs=%d hits=%d", coldRes.UpstreamRPCs, coldRes.CacheHits)
+	}
+	// Mutate the exported Go result directly — MUST NOT corrupt shared cache!
+	coldMap := coldRes.Result.(map[string]any)
+	coldMap["extra"] = "go-mutated"
+	coldMap["meta"].(map[string]any)["tag"] = "go-mutated-meta"
+
+	// 2. Warm cache hit aggressively mutating arrays, nested objects, keys, and verifying JS array/object fidelity.
+	mutRes, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `
+			const obj = mcp.github.list_issues({ mode: "rich" });
+			const isArrItems = Array.isArray(obj.items);
+			const isArrNums = Array.isArray(obj.nums);
+			const sameMetaRef = (obj.meta === obj.meta);
+			const sameItemRef = (obj.items[0] === obj.items[0]);
+
+			// Mutate nested object, add/delete properties, sort/push/splice/shrink/grow arrays.
+			obj.meta.nested.count = 42;
+			obj.meta.added = "new";
+			delete obj.extra;
+			obj.topAdded = true;
+
+			obj.items.sort((a, b) => a.id - b.id);
+			obj.items[0].name = "MUTATED";
+			obj.items.push({ id: 99, name: "injected" });
+
+			const spliced = obj.nums.splice(1, 1, 999);
+			const popped = obj.nums.pop();
+			obj.nums.length = 4; // indices 2 & 3 must be undefined, not resurrected 20!
+
+			const mappedIds = obj.items.map(x => x.id);
+			const filtered = obj.items.filter(x => x.id >= 2).length;
+			const reducedSum = obj.items.reduce((acc, x) => acc + x.id, 0);
+			const [firstItem] = obj.items;
+			const keys = Object.keys(obj).sort();
+			const serialized = JSON.stringify(obj);
+
+			return {
+				isArrItems,
+				isArrNums,
+				sameMetaRef,
+				sameItemRef,
+				nestedCount: obj.meta.nested.count,
+				extraPresent: "extra" in obj,
+				extraVal: obj.extra === undefined,
+				spliced0: spliced[0],
+				popped,
+				numsLen: obj.nums.length,
+				nums2Undef: obj.nums[2] === undefined,
+				mappedIds,
+				filtered,
+				reducedSum,
+				firstItemName: firstItem.name,
+				keys,
+				hasMutatedInJSON: serialized.indexOf("MUTATED") >= 0 && serialized.indexOf('"extra"') < 0,
+				returnedObj: obj
+			};
+		`,
+	})
+	if err != nil {
+		t.Fatalf("mutating warm execute failed: %v", err)
+	}
+	if mutRes.CacheHits != 1 || mutRes.UpstreamRPCs != 0 {
+		t.Fatalf("expected cache hit on mutating call, got hits=%d rpcs=%d", mutRes.CacheHits, mutRes.UpstreamRPCs)
+	}
+	mm := mutRes.Result.(map[string]any)
+	if mm["isArrItems"] != true || mm["isArrNums"] != true {
+		t.Fatalf("expected Array.isArray=true on COW slices: %+v", mm)
+	}
+	if mm["sameMetaRef"] != true || mm["sameItemRef"] != true {
+		t.Fatalf("expected stable JS object identity on repeated property reads: %+v", mm)
+	}
+	if fmt.Sprint(mm["nestedCount"]) != "42" || mm["extraPresent"] != false || mm["extraVal"] != true {
+		t.Fatalf("unexpected local mutation visibility: %+v", mm)
+	}
+	if fmt.Sprint(mm["spliced0"]) != "10" || fmt.Sprint(mm["popped"]) != "20" || fmt.Sprint(mm["numsLen"]) != "4" || mm["nums2Undef"] != true {
+		t.Fatalf("unexpected array splice/pop/length behavior: %+v", mm)
+	}
+	if mm["firstItemName"] != "MUTATED" || fmt.Sprint(mm["filtered"]) != "3" || fmt.Sprint(mm["reducedSum"]) != "105" {
+		t.Fatalf("unexpected array HOF behavior: %+v", mm)
+	}
+	if mm["hasMutatedInJSON"] != true {
+		t.Fatalf("expected JSON.stringify to reflect COW mutations: %+v", mm)
+	}
+	// Verify returned nested COW object was unwrapped into plain map[string]any.
+	if _, ok := mm["returnedObj"].(map[string]any); !ok {
+		t.Fatalf("expected returnedObj to unwrap to map[string]any, got %T", mm["returnedObj"])
+	}
+
+	// 3. Subsequent warm cache hit MUST see 100% pristine cached data!
+	verifyRes, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `
+			const obj = mcp.github.list_issues({ mode: "rich" });
+			return {
+				tag: obj.meta.tag,
+				count: obj.meta.nested.count,
+				addedUndef: obj.meta.added === undefined,
+				extra: obj.extra,
+				topAddedUndef: obj.topAdded === undefined,
+				itemsLen: obj.items.length,
+				itemIds: obj.items.map(x => x.id),
+				itemNames: obj.items.map(x => x.name),
+				nums: obj.nums
+			};
+		`,
+	})
+	if err != nil {
+		t.Fatalf("verify pristine execute failed: %v", err)
+	}
+	if verifyRes.CacheHits != 1 || verifyRes.UpstreamRPCs != 0 {
+		t.Fatalf("expected cache hit on verify call, got hits=%d rpcs=%d", verifyRes.CacheHits, verifyRes.UpstreamRPCs)
+	}
+	vm := verifyRes.Result.(map[string]any)
+	if vm["tag"] != "orig" || fmt.Sprint(vm["count"]) != "1" || vm["addedUndef"] != true || vm["extra"] != "keep" || vm["topAddedUndef"] != true {
+		t.Fatalf("cache corruption detected in object fields: %+v", vm)
+	}
+	if fmt.Sprint(vm["itemsLen"]) != "3" || fmt.Sprint(vm["itemIds"]) != "[3 1 2]" || fmt.Sprint(vm["itemNames"]) != "[c a b]" || fmt.Sprint(vm["nums"]) != "[30 10 20]" {
+		t.Fatalf("cache corruption detected in array fields: %+v", vm)
+	}
+
+	// 4. Exercise sparse child-cache path (array length > 512) + concurrent mutators under -race.
+	if _, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `const big = mcp.github.list_issues({ mode: "large" }); big[550].val = "poison"; return big[550].val;`,
+	}); err != nil {
+		t.Fatalf("large array mutate failed: %v", err)
+	}
+
+	errCh := make(chan error, 8)
+	for g := 0; g < 8; g++ {
+		go func(id int) {
+			res, e := gw.Execute(ctx, sandbox.ExecuteRequest{
+				Code: fmt.Sprintf(`
+					const [rich, big] = mcp.parallel([
+						{ call: "github.list_issues", args: { mode: "rich" } },
+						{ call: "github.list_issues", args: { mode: "large" } }
+					]);
+					const origVal = big[550].val;
+					const origExtra = rich.extra;
+					big[550].val = "goroutine-%d";
+					big.push({ idx: 999 });
+					rich.items.reverse();
+					rich.meta.nested.count = %d;
+					return { origVal, origExtra, len: big.length };
+				`, id, id+100),
+			})
+			if e != nil {
+				errCh <- e
+				return
+			}
+			out := res.Result.(map[string]any)
+			if out["origVal"] != "orig-550" || out["origExtra"] != "keep" || fmt.Sprint(out["len"]) != "601" {
+				errCh <- fmt.Errorf("goroutine %d observed cache bleed: %+v", id, out)
+				return
+			}
+			errCh <- nil
+		}(g)
+	}
+	for g := 0; g < 8; g++ {
+		if e := <-errCh; e != nil {
+			t.Fatal(e)
+		}
+	}
+	if fetchCalls.Load() != 2 {
+		t.Fatalf("expected exactly 2 upstream fetches (rich + large), got %d", fetchCalls.Load())
+	}
+}
+
+func TestExecuteVirginVMIsolationPrototypePollution(t *testing.T) {
+	gw := newTestGateway(t)
+	ctx := context.Background()
+
+	// Attempt prototype and global pollution in call 1.
+	res1, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `
+			Object.prototype.pwn = "polluted";
+			Array.prototype.evil = 1337;
+			globalThis.leakedSecret = "should-not-persist";
+			return { pwn: ({}).pwn, evil: ([]).evil, leaked: globalThis.leakedSecret };
+		`,
+	})
+	if err != nil {
+		t.Fatalf("pollution execute failed: %v", err)
+	}
+	m1 := res1.Result.(map[string]any)
+	if m1["pwn"] != "polluted" || fmt.Sprint(m1["evil"]) != "1337" {
+		t.Fatalf("expected local prototype mutation to be visible within call 1, got %+v", m1)
+	}
+
+	// Run 12 subsequent calls (exceeding reservoir cap) verifying ZERO cross-call bleed!
+	for i := 0; i < 12; i++ {
+		res, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+			Code: `
+				return {
+					hasPwn: "pwn" in ({}),
+					pwnUndef: ({}).pwn === undefined,
+					evilUndef: ([]).evil === undefined,
+					globalUndef: typeof leakedSecret === "undefined"
+				};
+			`,
+		})
+		if err != nil {
+			t.Fatalf("isolation check %d failed: %v", i, err)
+		}
+		m := res.Result.(map[string]any)
+		if m["hasPwn"] != false || m["pwnUndef"] != true || m["evilUndef"] != true || m["globalUndef"] != true {
+			t.Fatalf("virgin VM isolation broken on call %d: %+v", i, m)
+		}
+	}
+}
+
+func TestExecuteSyncVsAsyncPendingPromiseAndProgramCacheLRU(t *testing.T) {
+	gw := newTestGateway(t)
+	ctx := context.Background()
+
+	// 1. Sync script (no `await`) returning a fulfilled Promise still unwraps cleanly.
+	res1, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `return Promise.resolve(42);`,
+	})
+	if err != nil || fmt.Sprint(res1.Result) != "42" {
+		t.Fatalf("expected sync Promise.resolve(42) -> 42, got res=%+v err=%v", res1, err)
+	}
+
+	// 2. Sync script (no `await`) returning a rejected Promise returns clean error.
+	_, err = gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `return Promise.reject(new Error("sync-rejected"));`,
+	})
+	if err == nil || !strings.Contains(err.Error(), "sync-rejected") {
+		t.Fatalf("expected sync Promise.reject error, got %v", err)
+	}
+
+	// 3. Sync script (no `await`) returning an unresolved pending Promise MUST reject cleanly!
+	_, err = gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `return new Promise(() => {});`,
+	})
+	if err == nil || !strings.Contains(err.Error(), "unresolved pending promise") {
+		t.Fatalf("expected unresolved pending promise error in sync wrapper, got %v", err)
+	}
+
+	// 4. Exercise bounded Clock-LRU program cache beyond cap (256) with bare expressions & statements.
+	for i := 0; i < 270; i++ {
+		res, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+			Code: fmt.Sprintf(`%d + 1`, i),
+		})
+		if err != nil || fmt.Sprint(res.Result) != fmt.Sprint(i+1) {
+			t.Fatalf("program cache iter %d failed: res=%+v err=%v", i, res, err)
+		}
+	}
+}
+
+func TestReloadManifestReadOnlyUnlatchAndDotPrefixOverrides(t *testing.T) {
+	tmp := t.TempDir()
+	m := manifest.DefaultManifest()
+	m.Gateway.BlobsDir = filepath.Join(tmp, "blobs")
+	m.Gateway.TelemetryPath = ":memory:"
+	m.Policy.ReadOnly = true
+	// Test server.tool dot-prefix normalization in MutatingTools!
+	m.UpstreamServers["github"].MutatingTools = []string{"github.list_issues"}
+
+	gw, err := sandbox.NewGateway(context.Background(), m)
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+	defer gw.Close()
+
+	if !gw.GlobalReadOnly() {
+		t.Fatalf("expected GlobalReadOnly=true from manifest policy.read_only")
+	}
+	// github.list_issues overridden as mutating via dot prefix MUST be blocked in read-only mode.
+	_, err = gw.Execute(context.Background(), sandbox.ExecuteRequest{
+		Code: `return mcp.github.list_issues({});`,
+	})
+	if !errors.Is(err, policy.ErrReadOnlyMode) {
+		t.Fatalf("expected ErrReadOnlyMode for dot-prefix MutatingTools override, got %v", err)
+	}
+
+	// Reload manifest with policy.read_only=false -> MUST unlatch since CLI flag wasn't set!
+	m2 := manifest.DefaultManifest()
+	m2.Gateway.BlobsDir = filepath.Join(tmp, "blobs")
+	m2.Gateway.TelemetryPath = ":memory:"
+	m2.Policy.ReadOnly = false
+	if err := gw.ReloadManifest(context.Background(), m2); err != nil {
+		t.Fatalf("ReloadManifest: %v", err)
+	}
+	if gw.GlobalReadOnly() {
+		t.Fatalf("expected GlobalReadOnly=false after reloading policy.read_only=false without CLI override")
+	}
+	if _, err := gw.Execute(context.Background(), sandbox.ExecuteRequest{
+		Code: `return mcp.slack.post_message({ channel: "#ops", text: "after reload" });`,
+	}); err != nil {
+		t.Fatalf("expected mutation to succeed after unlatching policy.read_only, got %v", err)
+	}
+
+	// With explicit CLI WithGlobalReadOnly(true), reloading policy.read_only=false MUST stay read-only!
+	cliRO := newTestGateway(t, sandbox.WithGlobalReadOnly(true))
+	if err := cliRO.ReloadManifest(context.Background(), m2); err != nil {
+		t.Fatalf("cliRO ReloadManifest: %v", err)
+	}
+	if !cliRO.GlobalReadOnly() {
+		t.Fatalf("expected CLI WithGlobalReadOnly(true) to remain enforced across ReloadManifest")
+	}
+}
+
+func TestExecuteResultMarshalJSONSplicesRawBytes(t *testing.T) {
+	gw := newTestGateway(t)
+	res, err := gw.Execute(context.Background(), sandbox.ExecuteRequest{
+		Code: `
+			console.log("hello", { n: 1 });
+			return { msg: "ok", nums: [1, 2, 3], nested: { flag: true } };
+		`,
+	})
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+
+	// Both pointer and value marshaling must produce valid identical JSON.
+	rawPtr, err := json.Marshal(res)
+	if err != nil {
+		t.Fatalf("json.Marshal(*ExecuteResult) failed: %v", err)
+	}
+	rawVal, err := json.Marshal(*res)
+	if err != nil {
+		t.Fatalf("json.Marshal(ExecuteResult) failed: %v", err)
+	}
+	if string(rawPtr) != string(rawVal) {
+		t.Fatalf("pointer vs value MarshalJSON mismatch:\nptr=%s\nval=%s", rawPtr, rawVal)
+	}
+
+	var decoded sandbox.ExecuteResult
+	if err := json.Unmarshal(rawPtr, &decoded); err != nil {
+		t.Fatalf("unmarshal ExecuteResult failed: %v\nraw=%s", err, rawPtr)
+	}
+	if len(decoded.Logs) != 1 || decoded.Logs[0] != `hello {"n":1}` {
+		t.Fatalf("unexpected decoded logs: %v", decoded.Logs)
+	}
+	rm, ok := decoded.Result.(map[string]any)
+	if !ok || rm["msg"] != "ok" {
+		t.Fatalf("unexpected decoded result: %#v", decoded.Result)
+	}
+
+	// Manually constructed ExecuteResult (without rawResultJSON) must also marshal cleanly.
+	manual := sandbox.ExecuteResult{
+		Result:             map[string]any{"manual": true},
+		DryRun:             true,
+		DryRunCalls:        []sandbox.DryRunCall{{Server: "linear", Tool: "update", Args: map[string]any{"id": 1}}},
+		UpstreamRPCs:       2,
+		CacheHits:          3,
+		BlobOffloads:       1,
+		InvalidatedServers: []string{"linear"},
+		WallMS:             1.25,
+	}
+	rawManual, err := json.Marshal(manual)
+	if err != nil {
+		t.Fatalf("marshal manual ExecuteResult failed: %v", err)
+	}
+	var decodedManual sandbox.ExecuteResult
+	if err := json.Unmarshal(rawManual, &decodedManual); err != nil {
+		t.Fatalf("unmarshal manual ExecuteResult failed: %v\nraw=%s", err, rawManual)
+	}
+	if !decodedManual.DryRun || decodedManual.UpstreamRPCs != 2 || decodedManual.CacheHits != 3 || decodedManual.BlobOffloads != 1 || len(decodedManual.InvalidatedServers) != 1 {
+		t.Fatalf("manual ExecuteResult round-trip mismatch: %+v", decodedManual)
+	}
+}
+
+func TestResourceVersionReadResourceAndConsoleLogCap(t *testing.T) {
+	gw := newTestGateway(t)
+	ctx := context.Background()
+
+	v1 := gw.ResourceVersion()
+	if v1 == 0 {
+		t.Fatalf("expected non-zero ResourceVersion after mock bootstrap")
+	}
+
+	// ReadResource via O(1) index lookup.
+	data, mt, err := gw.ReadResource(ctx, "skill://sre-playbooks/auth-service/SKILL.md")
+	if err != nil || len(data) == 0 || mt == "" {
+		t.Fatalf("ReadResource failed: len=%d mt=%q err=%v", len(data), mt, err)
+	}
+
+	gw.Index().UpsertServerResources("sre_kb", []*mcp.Resource{
+		{URI: "skill://sre-playbooks/auth-service/SKILL.md", Name: "auth-service", MIMEType: "text/markdown"},
+		{URI: "skill://sre-playbooks/new-runbook/SKILL.md", Name: "new-runbook", MIMEType: "text/markdown"},
+	})
+	v2 := gw.ResourceVersion()
+	if v2 <= v1 {
+		t.Fatalf("expected ResourceVersion to advance after UpsertServerResources: v1=%d v2=%d", v1, v2)
+	}
+
+	// Console log cap skips excess lines cleanly.
+	logRes, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `
+			for (let i = 0; i < 400; i++) {
+				console.log("line", i);
+			}
+			return "ok";
+		`,
+	})
+	if err != nil {
+		t.Fatalf("console burst failed: %v", err)
+	}
+	if len(logRes.Logs) != 200 || logRes.Logs[0] != "line 0" || logRes.Logs[199] != "line 199" {
+		t.Fatalf("unexpected capped logs: len=%d first=%q last=%q", len(logRes.Logs), logRes.Logs[0], logRes.Logs[len(logRes.Logs)-1])
+	}
+}
+
+func TestRound2ZeroIIFEStrictModeAndASI(t *testing.T) {
+	gw := newTestGateway(t)
+	ctx := context.Background()
+
+	// 1. Single return with inner arrow-function return compiles zero-IIFE cleanly.
+	res, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `return [1, 2, 3].map(x => { return x * 2; });`,
+	})
+	if err != nil || fmt.Sprint(res.Result) != "[2 4 6]" {
+		t.Fatalf("expected [2 4 6], got res=%+v err=%v", res, err)
+	}
+
+	// 2. Strict mode MUST remain enforced in zero-IIFE bare expression and single-return forms.
+	for _, code := range []string{`undeclaredVar = 1`, `return undeclaredVar = 1;`} {
+		if _, err := gw.Execute(ctx, sandbox.ExecuteRequest{Code: code}); err == nil {
+			t.Fatalf("expected strict-mode ReferenceError for %q, got nil", code)
+		}
+	}
+
+	// 3. Automatic Semicolon Insertion (ASI) after `return\n` and `return // comment\n` must return undefined (nil).
+	for _, code := range []string{"return\n42;", "return // comment\n42;"} {
+		asiRes, err := gw.Execute(ctx, sandbox.ExecuteRequest{Code: code})
+		if err != nil {
+			t.Fatalf("ASI script %q failed: %v", code, err)
+		}
+		if asiRes.Result != nil {
+			t.Fatalf("expected ASI script %q to return nil (undefined), got %#v", code, asiRes.Result)
+		}
+	}
+
+	// 4. Hoisted function after return still works via IIFE fallback.
+	hoistRes, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `return helper(); function helper() { return 7; }`,
+	})
+	if err != nil || fmt.Sprint(hoistRes.Result) != "7" {
+		t.Fatalf("expected hoisted helper() -> 7, got res=%+v err=%v", hoistRes, err)
+	}
+
+	// 5. `this` in strict mode IIFE remains undefined.
+	thisRes, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `return this === undefined;`,
+	})
+	if err != nil || thisRes.Result != true {
+		t.Fatalf("expected `this === undefined` -> true, got res=%+v err=%v", thisRes, err)
+	}
+
+	// 6. Dynamic global access via globalThis["mcp"] binds all globals cleanly.
+	dynRes, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `return globalThis["mcp"].github.list_issues({}).length;`,
+	})
+	if err != nil || fmt.Sprint(dynRes.Result) != "2" {
+		t.Fatalf("expected globalThis[\"mcp\"] access -> 2, got res=%+v err=%v", dynRes, err)
+	}
+}
+
+func TestRound2ParallelPeekSharedMixedAndPolicy(t *testing.T) {
+	gw := newTestGateway(t)
+	ctx := context.Background()
+
+	// Prime ONLY github (leave linear cold).
+	if _, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `return mcp.github.list_issues({ repo: "core-platform" }).length;`,
+	}); err != nil {
+		t.Fatalf("prime github failed: %v", err)
+	}
+
+	// Mixed parallel: 1 warm cache hit (PeekShared) + 1 cold miss (single miss inline).
+	mixedRes, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `
+			const [g, l] = mcp.parallel([
+				{ call: "github.list_issues", args: { repo: "core-platform" } },
+				{ call: "linear.list_tasks", args: { team: "platform" } }
+			]);
+			return { g: g.length, l: l.length };
+		`,
+	})
+	if err != nil {
+		t.Fatalf("mixed parallel failed: %v", err)
+	}
+	if mixedRes.CacheHits != 1 || mixedRes.UpstreamRPCs != 1 {
+		t.Fatalf("expected 1 cache hit + 1 RPC on mixed parallel, got hits=%d rpcs=%d", mixedRes.CacheHits, mixedRes.UpstreamRPCs)
+	}
+
+	// All-warm parallel: 2 hits via PeekShared, 0 RPCs!
+	warmRes, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `
+			const [g, l] = mcp.parallel([
+				{ call: "github.list_issues", args: { repo: "core-platform" } },
+				{ call: "linear.list_tasks", args: { team: "platform" } }
+			]);
+			return { g: g.length, l: l.length };
+		`,
+	})
+	if err != nil {
+		t.Fatalf("all-warm parallel failed: %v", err)
+	}
+	if warmRes.CacheHits != 2 || warmRes.UpstreamRPCs != 0 {
+		t.Fatalf("expected 2 cache hits + 0 RPCs on warm parallel, got hits=%d rpcs=%d", warmRes.CacheHits, warmRes.UpstreamRPCs)
+	}
+
+	// Policy enforcement under ForceReadOnly still blocks mutation mixed with warm cache hit.
+	_, err = gw.ExecuteWithReadOnly(ctx, sandbox.ExecuteRequest{
+		Code: `
+			return mcp.parallel([
+				{ call: "github.list_issues", args: { repo: "core-platform" } },
+				{ call: "slack.post_message", args: { channel: "#ops", text: "blocked" } }
+			]);
+		`,
+	}, true)
+	if !errors.Is(err, policy.ErrReadOnlyMode) {
+		t.Fatalf("expected ErrReadOnlyMode for mutation in mcp.parallel, got %v", err)
+	}
+
+	// Invalid args type in mcp.parallel yields clean error.
+	if _, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+		Code: `return mcp.parallel([{ call: "github.list_issues", args: "not-an-object" }]);`,
+	}); err == nil {
+		t.Fatalf("expected TypeError for non-object args in mcp.parallel")
+	}
+}
+
+func TestRound2ParentContextCancelAndPooledTimeoutIsolation(t *testing.T) {
+	gw := newTestGateway(t)
+
+	// 1. Parent context cancellation interrupts infinite loop promptly before 30s sandbox timeout.
+	cctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err := gw.Execute(cctx, sandbox.ExecuteRequest{
+		Code: `while (true) {}`,
+	})
+	if err == nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled error, got %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("parent cancel took too long: %v", time.Since(start))
+	}
+
+	// 2. Repeated short timeouts must NOT poison pooledTimeout for subsequent fast executions.
+	for i := 0; i < 4; i++ {
+		_, err := gw.Execute(context.Background(), sandbox.ExecuteRequest{
+			Code:      `while (true) {}`,
+			TimeoutMS: 25,
+		})
+		if !errors.Is(err, sandbox.ErrExecutionTimeout) {
+			t.Fatalf("timeout iter %d: expected ErrExecutionTimeout, got %v", i, err)
+		}
+	}
+	for i := 0; i < 10; i++ {
+		res, err := gw.Execute(context.Background(), sandbox.ExecuteRequest{
+			Code: `return 1 + 2;`,
+		})
+		if err != nil || fmt.Sprint(res.Result) != "3" {
+			t.Fatalf("post-timeout fast exec %d failed: res=%+v err=%v", i, res, err)
+		}
+	}
+}
+
+func TestRound2SlabAndSparseCOWSliceIsolation(t *testing.T) {
+	gw := newTestGateway(t)
+	ctx := context.Background()
+
+	gw.Pool().Mock().RegisterToolHandler("github__list_issues", func(_ context.Context, args map[string]any) (*mcp.CallToolResult, error) {
+		n := 600 // dense slab path (<= 2048)
+		if args["size"] == "huge" {
+			n = 2500 // sparse path (> 2048)
+		}
+		rows := make([]map[string]any, n)
+		for i := range rows {
+			rows[i] = map[string]any{"idx": i, "tag": fmt.Sprintf("t-%d", i)}
+		}
+		raw, _ := json.Marshal(rows)
+		return &mcp.CallToolResult{
+			Content: []mcp.Content{&mcp.TextContent{Text: string(raw)}},
+		}, nil
+	})
+
+	for _, tc := range []struct {
+		size    string
+		probe   int
+		wantTag string
+	}{
+		{size: "slab", probe: 500, wantTag: "t-500"},
+		{size: "huge", probe: 2300, wantTag: "t-2300"},
+	} {
+		// Prime cache.
+		if _, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+			Code: fmt.Sprintf(`return mcp.github.list_issues({ size: %q }).length;`, tc.size),
+		}); err != nil {
+			t.Fatalf("prime %s failed: %v", tc.size, err)
+		}
+
+		// Filter + mutate across slab/sparse slice.
+		res1, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+			Code: fmt.Sprintf(`
+				const rows = mcp.github.list_issues({ size: %q });
+				const found = rows.filter(r => r.idx === %d);
+				found[0].tag = "POISON";
+				rows[0].tag = "POISON0";
+				rows.reverse();
+				return { mutated: found[0].tag, firstAfterRev: rows[0].idx };
+			`, tc.size, tc.probe),
+		})
+		if err != nil {
+			t.Fatalf("mutate %s failed: %v", tc.size, err)
+		}
+		if res1.Result.(map[string]any)["mutated"] != "POISON" {
+			t.Fatalf("expected local mutation visibility for %s: %+v", tc.size, res1.Result)
+		}
+
+		// Verify cache remains 100% pristine!
+		res2, err := gw.Execute(ctx, sandbox.ExecuteRequest{
+			Code: fmt.Sprintf(`
+				const rows = mcp.github.list_issues({ size: %q });
+				return { tag0: rows[0].tag, probeTag: rows[%d].tag, idx0: rows[0].idx };
+			`, tc.size, tc.probe),
+		})
+		if err != nil {
+			t.Fatalf("verify %s failed: %v", tc.size, err)
+		}
+		m2 := res2.Result.(map[string]any)
+		if m2["tag0"] != "t-0" || m2["probeTag"] != tc.wantTag || fmt.Sprint(m2["idx0"]) != "0" {
+			t.Fatalf("cache corruption on %s slice: %+v", tc.size, m2)
+		}
+	}
+}

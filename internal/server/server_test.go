@@ -202,3 +202,141 @@ func TestMCPServerForceReadOnlyAndErrorRedaction(t *testing.T) {
 		t.Fatalf("expected missing resource error to redact secret, got: %v", resErr)
 	}
 }
+
+func TestSingleMarshalPopulatesTextAndStructuredAndSyncResourcesVersioned(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	m := manifest.DefaultManifest()
+	m.Gateway.BlobsDir = tmp + "/blobs"
+	m.Gateway.TelemetryPath = ":memory:"
+
+	gw, err := sandbox.NewGateway(ctx, m)
+	if err != nil {
+		t.Fatalf("NewGateway: %v", err)
+	}
+	defer gw.Close()
+
+	gSrv := server.New(gw)
+	mcpSrv, cleanup := gSrv.NewMCPServer(ctx)
+	defer cleanup()
+
+	ct, st := mcp.NewInMemoryTransports()
+	srvErr := make(chan error, 1)
+	go func() { srvErr <- mcpSrv.Run(ctx, st) }()
+
+	client := mcp.NewClient(&mcp.Implementation{Name: "verify-client", Version: "1.0.0"}, nil)
+	sess, err := client.Connect(ctx, ct, nil)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer func() {
+		_ = sess.Close()
+		cancel()
+		<-srvErr
+	}()
+
+	// 1. Verify tools/list returns identical 2-tool surface across cached calls & Refresh.
+	list1, err := sess.ListTools(ctx, nil)
+	if err != nil || len(list1.Tools) != 2 {
+		t.Fatalf("ListTools #1: err=%v len=%d", err, len(list1.Tools))
+	}
+	list2, err := sess.ListTools(ctx, nil)
+	if err != nil || len(list2.Tools) != 2 {
+		t.Fatalf("ListTools #2: err=%v len=%d", err, len(list2.Tools))
+	}
+	raw1, _ := json.Marshal(list1.Tools)
+	raw2, _ := json.Marshal(list2.Tools)
+	if string(raw1) != string(raw2) {
+		t.Fatalf("cached tools/list diverged:\n1=%s\n2=%s", raw1, raw2)
+	}
+
+	// 2. Verify search_tools single-marshal populates BOTH TextContent and StructuredContent identically.
+	searchRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      server.ToolSearchTools,
+		Arguments: map[string]any{"query": "github issues", "limit": 5},
+	})
+	if err != nil || searchRes.IsError {
+		t.Fatalf("search_tools failed: err=%v res=%+v", err, searchRes)
+	}
+	if searchRes.StructuredContent == nil || len(searchRes.Content) == 0 {
+		t.Fatalf("expected both StructuredContent and TextContent on search_tools, got %+v", searchRes)
+	}
+	sText, ok := searchRes.Content[0].(*mcp.TextContent)
+	if !ok || sText.Text == "" {
+		t.Fatalf("expected non-empty TextContent on search_tools, got %#v", searchRes.Content[0])
+	}
+	var fromText, fromStructured sandbox.SearchToolsResult
+	if err := json.Unmarshal([]byte(sText.Text), &fromText); err != nil {
+		t.Fatalf("unmarshal search_tools TextContent: %v", err)
+	}
+	sStructRaw, _ := json.Marshal(searchRes.StructuredContent)
+	if err := json.Unmarshal(sStructRaw, &fromStructured); err != nil {
+		t.Fatalf("unmarshal search_tools StructuredContent: %v", err)
+	}
+	if len(fromText.Tools) == 0 || len(fromText.Tools) != len(fromStructured.Tools) {
+		t.Fatalf("search_tools TextContent vs StructuredContent mismatch: text=%d struct=%d", len(fromText.Tools), len(fromStructured.Tools))
+	}
+
+	// 3. Verify execute single-marshal populates BOTH TextContent and StructuredContent identically.
+	execRes, err := sess.CallTool(ctx, &mcp.CallToolParams{
+		Name:      server.ToolExecute,
+		Arguments: map[string]any{"code": `return mcp.github.list_issues({ repo: "core-platform" }).map(i => i.id);`},
+	})
+	if err != nil || execRes.IsError {
+		t.Fatalf("execute failed: err=%v res=%+v", err, execRes)
+	}
+	if execRes.StructuredContent == nil || len(execRes.Content) == 0 {
+		t.Fatalf("expected both StructuredContent and TextContent on execute, got %+v", execRes)
+	}
+	eText, ok := execRes.Content[0].(*mcp.TextContent)
+	if !ok || eText.Text == "" {
+		t.Fatalf("expected non-empty TextContent on execute, got %#v", execRes.Content[0])
+	}
+	var eFromText, eFromStructured sandbox.ExecuteResult
+	if err := json.Unmarshal([]byte(eText.Text), &eFromText); err != nil {
+		t.Fatalf("unmarshal execute TextContent: %v", err)
+	}
+	eStructRaw, _ := json.Marshal(execRes.StructuredContent)
+	if err := json.Unmarshal(eStructRaw, &eFromStructured); err != nil {
+		t.Fatalf("unmarshal execute StructuredContent: %v", err)
+	}
+	if eFromText.UpstreamRPCs != 1 || eFromText.UpstreamRPCs != eFromStructured.UpstreamRPCs {
+		t.Fatalf("execute TextContent vs StructuredContent mismatch: text=%+v struct=%+v", eFromText, eFromStructured)
+	}
+
+	// 4. Verify O(1) resources/list steady state AND dynamic update when ResourceVersion increments.
+	r1, err := sess.ListResources(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListResources #1: %v", err)
+	}
+	r2, err := sess.ListResources(ctx, nil)
+	if err != nil || len(r2.Resources) != len(r1.Resources) {
+		t.Fatalf("ListResources #2 steady-state: err=%v len=%d vs %d", err, len(r2.Resources), len(r1.Resources))
+	}
+
+	gw.Index().UpsertServerResources("sre_kb", []*mcp.Resource{
+		{
+			URI:         "skill://sre-playbooks/dynamic/SKILL.md",
+			Name:        "dynamic-runbook",
+			Description: "Dynamically indexed runbook",
+			MIMEType:    "text/markdown",
+		},
+	})
+
+	r3, err := sess.ListResources(ctx, nil)
+	if err != nil {
+		t.Fatalf("ListResources #3 after version bump: %v", err)
+	}
+	foundDynamic := false
+	for _, res := range r3.Resources {
+		if res.URI == "skill://sre-playbooks/dynamic/SKILL.md" {
+			foundDynamic = true
+			break
+		}
+	}
+	if !foundDynamic {
+		t.Fatalf("expected dynamically added resource to appear after ResourceVersion bump, got %d resources", len(r3.Resources))
+	}
+}

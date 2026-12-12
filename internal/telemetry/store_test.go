@@ -337,3 +337,149 @@ func TestStoreConcurrentRecordRotationAndSummaryRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestStoreLazySeedingAndIncrementalUpdatesAfterReopen(t *testing.T) {
+	t.Parallel()
+
+	logPath := filepath.Join(t.TempDir(), "lazy-seed.jsonl")
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	s1, err := Open(logPath)
+	if err != nil {
+		t.Fatalf("Open 1: %v", err)
+	}
+	for i := 1; i <= 10; i++ {
+		if err := s1.Record(ctx, Event{
+			Timestamp:           now.Add(time.Duration(i) * time.Second),
+			Tool:                "execute",
+			WallMS:              float64(i),
+			UpstreamRPCs:        1,
+			ClassicSchemaTokens: 10000,
+			GatewaySchemaTokens: 300,
+		}); err != nil {
+			t.Fatalf("Record %d: %v", i, err)
+		}
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatalf("Close 1: %v", err)
+	}
+
+	// Reopen non-empty file: record 5 MORE events BEFORE calling Summary (exercises lazy seed + flush barrier).
+	s2, err := Open(logPath)
+	if err != nil {
+		t.Fatalf("Open 2: %v", err)
+	}
+	defer s2.Close()
+
+	for i := 11; i <= 15; i++ {
+		if err := s2.Record(ctx, Event{
+			Timestamp:           now.Add(time.Duration(i) * time.Second),
+			Tool:                "search_tools",
+			WallMS:              float64(i),
+			UpstreamRPCs:        1,
+			ClassicSchemaTokens: 10000,
+			GatewaySchemaTokens: 300,
+		}); err != nil {
+			t.Fatalf("Record post-reopen %d: %v", i, err)
+		}
+	}
+
+	sum1, err := s2.Summary(ctx, time.Time{})
+	if err != nil {
+		t.Fatalf("Summary 1: %v", err)
+	}
+	if sum1.TotalCalls != 15 || sum1.CallsByTool["execute"] != 10 || sum1.CallsByTool["search_tools"] != 5 {
+		t.Fatalf("unexpected summary after reopen+record: %+v", sum1)
+	}
+	if sum1.P50WallMS != 8.0 || sum1.P95WallMS != 15.0 {
+		t.Fatalf("unexpected P50/P95: (%.1f, %.1f), want (8.0, 15.0)", sum1.P50WallMS, sum1.P95WallMS)
+	}
+
+	// Record 5 more events AFTER lazy seed to verify incremental updates with zero double-counting.
+	for i := 16; i <= 20; i++ {
+		if err := s2.Record(ctx, Event{
+			Timestamp:           now.Add(time.Duration(i) * time.Second),
+			Tool:                "execute",
+			WallMS:              float64(i),
+			UpstreamRPCs:        1,
+			ClassicSchemaTokens: 10000,
+			GatewaySchemaTokens: 300,
+		}); err != nil {
+			t.Fatalf("Record post-seed %d: %v", i, err)
+		}
+	}
+
+	sum2, err := s2.Summary(ctx, time.Time{})
+	if err != nil {
+		t.Fatalf("Summary 2: %v", err)
+	}
+	if sum2.TotalCalls != 20 || sum2.CallsByTool["execute"] != 15 || sum2.CallsByTool["search_tools"] != 5 {
+		t.Fatalf("unexpected summary after incremental update: %+v", sum2)
+	}
+	if sum2.P50WallMS != 10.0 || sum2.P95WallMS != 19.0 {
+		t.Fatalf("unexpected P50/P95 after incremental update: (%.1f, %.1f), want (10.0, 19.0)", sum2.P50WallMS, sum2.P95WallMS)
+	}
+}
+
+func TestStoreInMemoryBoundedCap(t *testing.T) {
+	t.Parallel()
+
+	store, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open(:memory:): %v", err)
+	}
+	defer store.Close()
+
+	ctx := context.Background()
+	total := maxMemoryEvents + 25
+	for i := 1; i <= total; i++ {
+		if err := store.Record(ctx, Event{
+			Tool:                "execute",
+			WallMS:              float64(i),
+			ClassicSchemaTokens: 1000,
+			GatewaySchemaTokens: 100,
+		}); err != nil {
+			t.Fatalf("Record %d: %v", i, err)
+		}
+	}
+
+	if got := len(store.memEvents); got != maxMemoryEvents {
+		t.Fatalf("memEvents len = %d, want capped %d", got, maxMemoryEvents)
+	}
+	sum, err := store.Summary(ctx, time.Time{})
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	if sum.TotalCalls != maxMemoryEvents {
+		t.Fatalf("TotalCalls = %d, want %d", sum.TotalCalls, maxMemoryEvents)
+	}
+}
+
+func TestStoreMalformedLinesSkippedAndNoScannerAliasing(t *testing.T) {
+	t.Parallel()
+
+	logPath := filepath.Join(t.TempDir(), "mixed.jsonl")
+	raw := "\n" +
+		`{"timestamp":"2026-06-01T12:00:01Z","tool":"execute","wall_ms":10,"upstream_rpcs":1,"classic_schema_tokens":1000,"gateway_schema_tokens":100}` + "\n" +
+		`{"timestamp":"2026-06-01T12:00:02Z","tool":"broken` + "\n" +
+		`{"timestamp":"2026-06-01T12:00:03Z","tool":"search_tools","wall_ms":20,"upstream_rpcs":1,"classic_schema_tokens":1000,"gateway_schema_tokens":100}TRAILING` + "\n" +
+		`{"timestamp":"2026-06-01T12:00:04Z","tool":"search_tools","wall_ms":30,"upstream_rpcs":2,"classic_schema_tokens":1000,"gateway_schema_tokens":100}` + "\n"
+	if err := os.WriteFile(logPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("write mixed file: %v", err)
+	}
+
+	store, err := Open(logPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer store.Close()
+
+	sum, err := store.Summary(context.Background(), time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	if sum.TotalCalls != 2 || sum.CallsByTool["execute"] != 1 || sum.CallsByTool["search_tools"] != 1 {
+		t.Fatalf("unexpected summary for mixed file: %+v", sum)
+	}
+}

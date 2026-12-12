@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -20,7 +21,18 @@ const (
 	DefaultStartTimeout = 10 * time.Second
 	// DefaultDialTimeout is the per-attempt Unix socket dial timeout.
 	DefaultDialTimeout = 2 * time.Second
+
+	bridgeBufSize   = 32 * 1024
+	initPollBackoff = 2 * time.Millisecond
+	maxPollBackoff  = 25 * time.Millisecond
 )
+
+var bridgeBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, bridgeBufSize)
+		return &b
+	},
+}
 
 // ConnectOptions configures the transparent stdio <-> UDS daemon bridge used by `mcpgw connect`.
 type ConnectOptions struct {
@@ -141,7 +153,7 @@ func ensureDaemonAndDial(
 		_ = lockFile.Close()
 	}()
 
-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+	if err := flockContext(ctx, int(lockFile.Fd()), startTimeout); err != nil {
 		return nil, fmt.Errorf("shim: acquire spawn lock: %w", err)
 	}
 
@@ -198,10 +210,61 @@ func ensureDaemonAndDial(
 	// Release child process handle so it runs detached without becoming a zombie if shim stays alive.
 	go func() { _ = cmd.Wait() }()
 
+	return waitForDaemonReady(ctx, targetSockPath, logPath, startTimeout, dialTimeout)
+}
+
+func flockContext(ctx context.Context, fd int, timeout time.Duration) error {
+	err := syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+		return err
+	}
+
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+
+	backoff := initPollBackoff
+	retryTimer := time.NewTimer(backoff)
+	defer retryTimer.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return context.DeadlineExceeded
+		case <-retryTimer.C:
+		}
+		err = syscall.Flock(fd, syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return err
+		}
+		backoff = min(backoff*2, maxPollBackoff)
+		retryTimer.Reset(backoff)
+	}
+}
+
+func waitForDaemonReady(
+	ctx context.Context,
+	targetSockPath string,
+	logPath string,
+	startTimeout, dialTimeout time.Duration,
+) (*net.UnixConn, error) {
 	deadline := time.NewTimer(startTimeout)
 	defer deadline.Stop()
-	ticker := time.NewTicker(25 * time.Millisecond)
-	defer ticker.Stop()
+
+	backoff := initPollBackoff
+	var retryTimer *time.Timer
+	defer func() {
+		if retryTimer != nil {
+			retryTimer.Stop()
+		}
+	}()
 
 	var lastErr error
 	for {
@@ -211,13 +274,20 @@ func ensureDaemonAndDial(
 		}
 		lastErr = dialErr
 
+		if retryTimer == nil {
+			retryTimer = time.NewTimer(backoff)
+		} else {
+			retryTimer.Reset(backoff)
+		}
+
 		select {
 		case <-ctx.Done():
 			return nil, fmt.Errorf("shim: cancelled waiting for daemon socket %q: %w", targetSockPath, ctx.Err())
 		case <-deadline.C:
 			return nil, fmt.Errorf("shim: timed out after %s waiting for daemon socket %q (check %s): %w", startTimeout, targetSockPath, logPath, lastErr)
-		case <-ticker.C:
+		case <-retryTimer.C:
 		}
+		backoff = min(backoff*2, maxPollBackoff)
 	}
 }
 
@@ -232,7 +302,9 @@ func bridgeStdio(ctx context.Context, conn *net.UnixConn, stdin io.Reader, stdou
 
 	// stdin -> unix socket
 	go func() {
-		_, err := io.Copy(conn, stdin)
+		bufPtr := bridgeBufPool.Get().(*[]byte)
+		defer bridgeBufPool.Put(bufPtr)
+		_, err := io.CopyBuffer(conn, stdin, *bufPtr)
 		// Half-close write side so the daemon finishes sending any final JSON-RPC responses.
 		_ = conn.CloseWrite()
 		inErrCh <- err
@@ -240,7 +312,9 @@ func bridgeStdio(ctx context.Context, conn *net.UnixConn, stdin io.Reader, stdou
 
 	// unix socket -> stdout
 	go func() {
-		_, err := io.Copy(stdout, conn)
+		bufPtr := bridgeBufPool.Get().(*[]byte)
+		defer bridgeBufPool.Put(bufPtr)
+		_, err := io.CopyBuffer(stdout, conn, *bufPtr)
 		outErrCh <- err
 	}()
 
@@ -249,10 +323,12 @@ func bridgeStdio(ctx context.Context, conn *net.UnixConn, stdin io.Reader, stdou
 	case outErr = <-outErrCh:
 		// Daemon closed our connection; close socket and see if stdin exits promptly.
 		_ = conn.Close()
+		drainTimer := time.NewTimer(100 * time.Millisecond)
 		select {
 		case inErr = <-inErrCh:
-		case <-time.After(100 * time.Millisecond):
+		case <-drainTimer.C:
 		}
+		drainTimer.Stop()
 	case inErr = <-inErrCh:
 		// Stdin reached EOF (or errored); wait for daemon to flush remaining responses until EOF.
 		select {

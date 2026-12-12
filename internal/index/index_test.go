@@ -1,7 +1,9 @@
 package index
 
 import (
+	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -370,5 +372,264 @@ func TestMutatingToolsOverrideAndHotReloadRevert(t *testing.T) {
 	hits := idx.Search("custom_probe", "db", 5)
 	if len(hits) == 0 || hits[0].ReadOnly {
 		t.Fatalf("expected Search hit for custom_probe to reflect reverted ReadOnly=false, got %+v", hits)
+	}
+}
+
+func TestIndexContractsVersionClassicSchemaBytesResourceByURIAndSearchFiltered(t *testing.T) {
+	t.Parallel()
+
+	idx := New()
+	if idx.Version() != 0 {
+		t.Fatalf("initial Version = %d, want 0", idx.Version())
+	}
+	if idx.ClassicSchemaBytes() != 0 {
+		t.Fatalf("initial ClassicSchemaBytes = %d, want 0", idx.ClassicSchemaBytes())
+	}
+
+	assertClassicBytesExact := func(step string) {
+		t.Helper()
+		allTools := idx.AllTools()
+		want := 0
+		if len(allTools) > 0 {
+			payloads := make([]map[string]any, 0, len(allTools))
+			for _, tool := range allTools {
+				payloads = append(payloads, map[string]any{
+					"name":        tool.FullName,
+					"description": tool.Description,
+					"inputSchema": tool.InputSchema,
+				})
+			}
+			raw, err := json.Marshal(payloads)
+			if err != nil {
+				t.Fatalf("%s: stdlib marshal: %v", step, err)
+			}
+			want = len(raw)
+		}
+		if got := idx.ClassicSchemaBytes(); got != want {
+			t.Fatalf("%s: ClassicSchemaBytes() = %d, want %d", step, got, want)
+		}
+	}
+
+	v0 := idx.Version()
+	idx.UpsertServerTools("github", []*mcp.Tool{
+		{
+			Name:        "list_issues",
+			Description: "List <open> issues & PRs for repo.",
+			InputSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"repo":  map[string]any{"type": "string"},
+					"limit": map[string]any{"type": "integer"},
+				},
+			},
+		},
+		{
+			Name:        "ping",
+			Description: "Health ping without schema.",
+		},
+	})
+	v1 := idx.Version()
+	if v1 <= v0 {
+		t.Fatalf("UpsertServerTools must increment Version: %d -> %d", v0, v1)
+	}
+	assertClassicBytesExact("after github upsert")
+
+	idx.UpsertServerResources("sre_kb", []*mcp.Resource{
+		{
+			URI:         "skill://sre/issues-runbook/SKILL.md",
+			Name:        "issues-runbook",
+			Description: "Runbook for triaging open issues and incidents.",
+			MIMEType:    "text/markdown",
+		},
+		{
+			URI:         "skill://sre/alerts-runbook/SKILL.md",
+			Name:        "alerts-runbook",
+			Description: "Runbook for production alerts.",
+			MIMEType:    "text/markdown",
+		},
+	})
+	v2 := idx.Version()
+	if v2 <= v1 {
+		t.Fatalf("UpsertServerResources must increment Version: %d -> %d", v1, v2)
+	}
+	assertClassicBytesExact("after resources upsert")
+
+	// O(1) GetResourceByURI lookup.
+	res, ok := idx.GetResourceByURI("skill://sre/issues-runbook/SKILL.md")
+	if !ok || res.Server != "sre_kb" || res.Name != "issues-runbook" {
+		t.Fatalf("GetResourceByURI failed: ok=%v res=%+v", ok, res)
+	}
+	if _, ok := idx.GetResourceByURI("skill://missing"); ok {
+		t.Fatalf("expected missing URI lookup to return false")
+	}
+
+	// SearchFiltered(..., includeResources=false) excludes resources in both browse and BM25 modes.
+	browseToolsOnly := idx.SearchFiltered("*", "", 10, false)
+	if len(browseToolsOnly) != 2 {
+		t.Fatalf("browse tools-only len = %d, want 2: %+v", len(browseToolsOnly), browseToolsOnly)
+	}
+	for _, h := range browseToolsOnly {
+		if h.Kind != "tool" {
+			t.Fatalf("expected only tool hits in browse tools-only mode, got %+v", h)
+		}
+	}
+	bm25WithRes := idx.SearchFiltered("issues", "", 10, true)
+	bm25ToolsOnly := idx.SearchFiltered("issues", "", 10, false)
+	if len(bm25WithRes) < 2 {
+		t.Fatalf("expected both tool and resource hits for 'issues', got %+v", bm25WithRes)
+	}
+	if len(bm25ToolsOnly) != 1 || bm25ToolsOnly[0].Kind != "tool" || bm25ToolsOnly[0].FullName != "github.list_issues" {
+		t.Fatalf("expected only github.list_issues with includeResources=false, got %+v", bm25ToolsOnly)
+	}
+
+	// ConfigureFromManifest increments version and preserves ClassicSchemaBytes.
+	idx.ConfigureFromManifest(&manifest.Manifest{
+		UpstreamServers: map[string]*manifest.UpstreamServer{
+			"github": {MutatingTools: []string{"github.list_issues"}},
+		},
+	})
+	v3 := idx.Version()
+	if v3 <= v2 {
+		t.Fatalf("ConfigureFromManifest must increment Version: %d -> %d", v2, v3)
+	}
+	if e, ok := idx.GetTool("github", "github.list_issues"); !ok || e.ReadOnly {
+		t.Fatalf("server.tool prefix normalization failed for mutating_tools override: ok=%v entry=%+v", ok, e)
+	}
+	assertClassicBytesExact("after ConfigureFromManifest")
+
+	// RemoveServer cleans up ClassicSchemaBytes and resourcesByURI and increments Version.
+	idx.RemoveServer("sre_kb")
+	v4 := idx.Version()
+	if v4 <= v3 {
+		t.Fatalf("RemoveServer must increment Version: %d -> %d", v3, v4)
+	}
+	if _, ok := idx.GetResourceByURI("skill://sre/issues-runbook/SKILL.md"); ok {
+		t.Fatalf("removed server resource still present in GetResourceByURI")
+	}
+	idx.RemoveServer("github")
+	assertClassicBytesExact("after removing all servers")
+	if idx.ClassicSchemaBytes() != 0 {
+		t.Fatalf("expected ClassicSchemaBytes = 0 after removing all tools, got %d", idx.ClassicSchemaBytes())
+	}
+}
+
+func TestIndexPrefixDeterminismAndTopKEquivalence(t *testing.T) {
+	t.Parallel()
+
+	idx := New()
+	tools := make([]*mcp.Tool, 0, 120)
+	for i := range 120 {
+		tools = append(tools, &mcp.Tool{
+			Name:        fmt.Sprintf("list_issue_items_%03d", i),
+			Description: fmt.Sprintf("Manage issues, issue_tracker, and issueless records for cluster %03d", i),
+		})
+	}
+	idx.UpsertServerTools("ops", tools)
+
+	// Repeated prefix queries must yield bit-identical deterministic order and scores.
+	baseline := idx.Search("issue", "", 10)
+	if len(baseline) != 10 {
+		t.Fatalf("expected 10 hits, got %d", len(baseline))
+	}
+	for iter := range 25 {
+		got := idx.Search("issue", "", 10)
+		if !reflect.DeepEqual(got, baseline) {
+			t.Fatalf("non-deterministic prefix search on iter %d:\ngot:  %+v\nwant: %+v", iter, got, baseline)
+		}
+	}
+
+	// Partial top-K heap (limit=5) must match full sort (limit=200)[:5] identically.
+	full := idx.Search("cluster issues", "", 200)
+	top5 := idx.Search("cluster issues", "", 5)
+	if len(top5) != 5 || len(full) < 5 {
+		t.Fatalf("unexpected lengths: top5=%d full=%d", len(top5), len(full))
+	}
+	if !reflect.DeepEqual(top5, full[:5]) {
+		t.Fatalf("top-K heap diverged from full sort:\ntop5: %+v\nfull: %+v", top5, full[:5])
+	}
+}
+
+func TestIndexTokenizeAndNormalizeDifferentialASCIIvsUnicode(t *testing.T) {
+	t.Parallel()
+
+	inputs := []string{
+		"",
+		"a",
+		"0",
+		"v2",
+		"list_issues",
+		"getHTTPResponse",
+		"statusReset",
+		"listIssues2Go",
+		"GitHub.List_Issues-v2/foo:bar",
+		"PRODUCTION ALERTS KUBERNETES",
+		"already lowercase ascii 123",
+		"Transcrição de áudio em português",
+		"mitigac\u0327a\u0303o corrupc\u0327a\u0303o",
+		"MixedASCII_With_Ação_Épico",
+		"___---...   ",
+		"P0 P1 P2 a b c 1 2 3",
+	}
+
+	for _, in := range inputs {
+		gotTok := tokenize(in)
+		wantTok := tokenizeUnicode(in)
+		if !reflect.DeepEqual(gotTok, wantTok) {
+			t.Errorf("tokenize(%q) = %#v, want %#v", in, gotTok, wantTok)
+		}
+		gotNorm := normalizeText(in)
+		wantNorm := normalizeTextUnicode(in)
+		if gotNorm != wantNorm {
+			t.Errorf("normalizeText(%q) = %q, want %q", in, gotNorm, wantNorm)
+		}
+	}
+}
+
+func TestDescriptionsCompactAndDocumentAllAPIs(t *testing.T) {
+	t.Parallel()
+
+	sDesc := BuildSearchToolsDescription()
+	eDesc := BuildExecuteDescription()
+	for _, needle := range []string{"mcp.parallel", "mcp.call", "blobs.readJSON", "resources.read", "blobs.read"} {
+		if !strings.Contains(eDesc, needle) {
+			t.Errorf("BuildExecuteDescription() missing %q: %q", needle, eDesc)
+		}
+	}
+	if total := len(sDesc) + len(eDesc); total > 650 {
+		t.Errorf("expected tightened descriptions <= 650 bytes, got %d", total)
+	}
+}
+
+func TestTokenizeAppendStackAndUnicodeFallback(t *testing.T) {
+	t.Parallel()
+
+	// >16 tokens (exceeds stack [16]string capacity cleanly) and mixed ASCII->Unicode rollback.
+	cases := []string{
+		"alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau",
+		"ascii_prefix_before_transcrição_áudio_final",
+		"CamelCase_Before_Ação",
+		"single",
+		"a b c",
+		"",
+	}
+
+	for _, in := range cases {
+		var stackBuf [16]string
+		got := tokenizeAppend(stackBuf[:0], in)
+		want := tokenizeUnicode(in)
+		if len(got) == 0 && len(want) == 0 {
+			continue
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("tokenizeAppend(%q) = %#v, want %#v", in, got, want)
+		}
+	}
+
+	// Verify pre-populated dst prefix is preserved even when falling back to Unicode mid-string.
+	dst := []string{"keep"}
+	got := tokenizeAppend(dst, "hello ação")
+	want := []string{"keep", "hello", "acao"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("tokenizeAppend with non-empty dst = %#v, want %#v", got, want)
 	}
 }

@@ -198,14 +198,19 @@ func DialSession(
 	return s, nil
 }
 
+var emptyArgsMap = map[string]any{}
+
 // CallTool invokes an upstream MCP tool on the persistent session.
 func (s *Session) CallTool(ctx context.Context, rawToolName string, args map[string]any) (*mcp.CallToolResult, error) {
 	if !s.Alive() {
 		return nil, fmt.Errorf("upstream %q: session closed", s.serverName)
 	}
-	s.Touch()
+	return s.callTool(ctx, rawToolName, args)
+}
+
+func (s *Session) callTool(ctx context.Context, rawToolName string, args map[string]any) (*mcp.CallToolResult, error) {
 	if args == nil {
-		args = map[string]any{}
+		args = emptyArgsMap
 	}
 	res, err := s.cs.CallTool(ctx, &mcp.CallToolParams{
 		Name:      rawToolName,
@@ -220,7 +225,10 @@ func (s *Session) ListTools(ctx context.Context) ([]*mcp.Tool, error) {
 	if !s.Alive() {
 		return nil, fmt.Errorf("upstream %q: session closed", s.serverName)
 	}
-	s.Touch()
+	return s.listTools(ctx)
+}
+
+func (s *Session) listTools(ctx context.Context) ([]*mcp.Tool, error) {
 	var tools []*mcp.Tool
 	var cursor string
 	for {
@@ -243,7 +251,10 @@ func (s *Session) ListResources(ctx context.Context) ([]*mcp.Resource, error) {
 	if !s.Alive() {
 		return nil, fmt.Errorf("upstream %q: session closed", s.serverName)
 	}
-	s.Touch()
+	return s.listResources(ctx)
+}
+
+func (s *Session) listResources(ctx context.Context) ([]*mcp.Resource, error) {
 	var resources []*mcp.Resource
 	var cursor string
 	for {
@@ -266,7 +277,10 @@ func (s *Session) ReadResource(ctx context.Context, uri string) ([]byte, string,
 	if !s.Alive() {
 		return nil, "", fmt.Errorf("upstream %q: session closed", s.serverName)
 	}
-	s.Touch()
+	return s.readResource(ctx, uri)
+}
+
+func (s *Session) readResource(ctx context.Context, uri string) ([]byte, string, error) {
 	res, err := s.cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: uri})
 	if err != nil {
 		return nil, "", err
@@ -293,6 +307,10 @@ func (s *Session) Ping(ctx context.Context) (time.Duration, error) {
 	if !s.Alive() {
 		return 0, fmt.Errorf("upstream %q: session closed", s.serverName)
 	}
+	return s.ping(ctx)
+}
+
+func (s *Session) ping(ctx context.Context) (time.Duration, error) {
 	start := time.Now()
 	err := s.cs.Ping(ctx, &mcp.PingParams{})
 	if err != nil {
@@ -417,9 +435,9 @@ func buildStdioTransport(
 }
 
 type headerAuthRoundTripper struct {
-	base    http.RoundTripper
-	headers map[string]string
-	bearer  string
+	base       http.RoundTripper
+	headers    map[string]string
+	authHeader string
 }
 
 func (rt *headerAuthRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -429,8 +447,8 @@ func (rt *headerAuthRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 			cloned.Header.Set(k, v)
 		}
 	}
-	if rt.bearer != "" && cloned.Header.Get("Authorization") == "" {
-		cloned.Header.Set("Authorization", "Bearer "+rt.bearer)
+	if rt.authHeader != "" && cloned.Header.Get("Authorization") == "" {
+		cloned.Header.Set("Authorization", rt.authHeader)
 	}
 	return rt.base.RoundTrip(cloned)
 }
@@ -440,17 +458,20 @@ func buildHTTPClient(ctx context.Context, cfg manifest.UpstreamServer, resolver 
 		return nil, errors.New("http/sse transport requires url")
 	}
 
-	resolvedHeaders := make(map[string]string, len(cfg.Headers))
-	for k, rawVal := range cfg.Headers {
-		val, err := resolver.ResolveString(ctx, rawVal)
-		if err != nil {
-			return nil, fmt.Errorf("resolve header %q: %w", k, err)
+	var resolvedHeaders map[string]string
+	if len(cfg.Headers) > 0 {
+		resolvedHeaders = make(map[string]string, len(cfg.Headers))
+		for k, rawVal := range cfg.Headers {
+			val, err := resolver.ResolveString(ctx, rawVal)
+			if err != nil {
+				return nil, fmt.Errorf("resolve header %q: %w", k, err)
+			}
+			resolvedHeaders[k] = val
 		}
-		resolvedHeaders[k] = val
 	}
 
 	baseRT := http.DefaultTransport
-	var bearerToken string
+	var authHeader string
 
 	if authCfg := cfg.EffectiveAuth(); authCfg != nil {
 		switch strings.ToLower(strings.TrimSpace(authCfg.Type)) {
@@ -465,7 +486,9 @@ func buildHTTPClient(ctx context.Context, cfg manifest.UpstreamServer, resolver 
 				if err != nil {
 					return nil, fmt.Errorf("resolve bearer token: %w", err)
 				}
-				bearerToken = strings.TrimSpace(tok)
+				if trimmed := strings.TrimSpace(tok); trimmed != "" {
+					authHeader = "Bearer " + trimmed
+				}
 			}
 		case "oauth2":
 			clientSecret, err := resolver.ResolveString(ctx, authCfg.ClientSecret)
@@ -488,11 +511,15 @@ func buildHTTPClient(ctx context.Context, cfg manifest.UpstreamServer, resolver 
 		}
 	}
 
+	if len(resolvedHeaders) == 0 && authHeader == "" {
+		return &http.Client{Transport: baseRT}, nil
+	}
+
 	return &http.Client{
 		Transport: &headerAuthRoundTripper{
-			base:    baseRT,
-			headers: resolvedHeaders,
-			bearer:  bearerToken,
+			base:       baseRT,
+			headers:    resolvedHeaders,
+			authHeader: authHeader,
 		},
 	}, nil
 }
@@ -507,12 +534,14 @@ func (defaultEnvResolver) ResolveString(_ context.Context, raw string) (string, 
 	if strings.HasPrefix(raw, "secret://") {
 		return "", fmt.Errorf("upstream: secret URI %q requires a configured SecretResolver", raw)
 	}
+	if !strings.Contains(raw, "${") {
+		return raw, nil
+	}
 	return envPlaceholderRe.ReplaceAllStringFunc(raw, func(match string) string {
-		sub := envPlaceholderRe.FindStringSubmatch(match)
-		if len(sub) != 2 {
+		if len(match) < 4 {
 			return match
 		}
-		return os.Getenv(sub[1])
+		return os.Getenv(match[2 : len(match)-1])
 	}), nil
 }
 
