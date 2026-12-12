@@ -1,0 +1,37 @@
+# Cache
+
+## Overview
+`internal/cache` provides a thread-safe, TTL-bound, singleflight-deduplicated in-memory response cache for read-only MCP tool invocations keyed by `(server, tool, canonicalArgsDigest)`. It bounds total occupancy in $O(1)$ via bounded tail expiration sweeps and an intrusive CLOCK/Second-Chance LRU list, offers both defensive-copy (`EnsureLoaded`) and zero-clone immutable (`EnsureLoadedShared`, `PeekShared`) access paths, prevents stale fills across invalidations using generation counters, and supports per-server surgical invalidation when mutating tools execute.
+
+## Interface
+- `[response.go:DefaultMaxEntries]` — default upper bound (`1000`) on total cached entries across all servers.
+- `[response.go:CacheStats]` — point-in-time metrics struct (`Hits`, `Misses`, `Evictions`, `Entries`, `ActiveServers`).
+- `[response.go:Option]` — functional option type for configuring `ResponseCache`.
+- `[response.go:WithClock]` — overrides the time source used for TTL evaluation.
+- `[response.go:WithMaxEntries]` — sets the total entry cap across all servers (non-positive values fall back to `DefaultMaxEntries`).
+- `[response.go:ResponseCache]` — thread-safe in-memory cache with per-server partitioning, intrusive CLOCK/Second-Chance LRU, and `singleflight.Group` coalescing.
+- `[response.go:NewResponseCache]` — constructs a `ResponseCache` with `DefaultMaxEntries` and `time.Now` defaults.
+- `[response.go:CanonicalArgsKey]` — deterministically hashes a `map[string]any` argument map into a SHA-256 hex digest.
+- `[response.go:ResponseCache.PeekShared]` — performs an $O(1)$ zero-clone lookup for `(server, tool, args)` without invoking a fetcher; increments `hits` on fresh hit and leaves `misses` untouched on miss/expiry/unhashable args (callers must not mutate the returned value).
+- `[response.go:ResponseCache.EnsureLoaded]` — returns a fresh cached value or coordinates a singleflight fetch on miss/expiry, returning a defensive deep copy outside `mu.RLock`.
+- `[response.go:ResponseCache.EnsureLoadedShared]` — returns the cached immutable value for `(server, tool, args)` without deep-cloning for trusted read-only or Copy-on-Write callers, coordinating a singleflight fetch on miss/expiry (callers must not mutate the returned value).
+- `[response.go:ResponseCache.InvalidateServer]` — evicts all cached entries belonging to one server without affecting other servers.
+- `[response.go:ResponseCache.InvalidateAll]` — evicts all cached entries across all servers.
+- `[response.go:ResponseCache.Stats]` — returns an $O(1)$ point-in-time `CacheStats` snapshot.
+
+## Invariants
+- Canonical key stability & zero-alloc digest fast path: `CanonicalArgsKey` and internal `[response.go:canonicalArgsDigest]` normalize `nil` and empty maps to `"{}"` (precomputed `emptyArgsHash` / `emptyArgsDigest`), stack-encode maps with `<= 4` printable ASCII primitive entries in a 256-byte buffer, and fall back to pooled `segmentio/encoding/json.Append` (`EscapeHTML|SortMapKeys`) for byte-exact `encoding/json` + SHA-256 parity; canonical entries are keyed by compact 48-byte `digestKey` (decoding 64-char hex `argsHash` via `[response.go:decodeLowerHex32]` for seamless interop across `EnsureLoaded`, `EnsureLoadedShared`, and `PeekShared`), with `rawKey` fallback for custom non-SHA-256 strings (`[response.go:CanonicalArgsKey]`, `[response.go:canonicalArgsDigest]`, `[response.go:decodeLowerHex32]`).
+- $O(1)$ bounded capacity & CLOCK/Second-Chance LRU: `maxEntries` is always positive (falling back to `DefaultMaxEntries`); inserts run a bounded expired-tail sweep (`maxTailExpirySweep=16`) via `[response.go:ResponseCache.sweepTailAndEvictLocked]` and evict via an intrusive doubly-linked CLOCK/Second-Chance list (`lruHead`/`lruTail`, per-entry `accessed atomic.Bool`) in `[response.go:ResponseCache.evictToCapacityLocked]` whenever inserting would exceed `maxEntries` (`[response.go:WithMaxEntries]`, `[response.go:NewResponseCache]`, `[response.go:ResponseCache.insertDigestLocked]`, `[response.go:ResponseCache.insertRawLocked]`).
+- Non-positive TTL bypass: `EnsureLoaded` and `EnsureLoadedShared` with `ttl <= 0` skip argument hashing, cache storage, cloning, and singleflight coalescing, invoking `fetcher` directly and incrementing `misses` (`[response.go:ResponseCache.EnsureLoaded]`, `[response.go:ResponseCache.EnsureLoadedShared]`).
+- Singleflight deduplication, context isolation & defensive cloning: concurrent misses for the same key coalesce via `[response.go:ResponseCache.slowFetch]`, detaching caller cancellation with `context.WithoutCancel(ctx)` + `DoChan`/`select` when `ctx.Done() != nil` (and synchronous `sf.Do` when `ctx.Done() == nil`) so one canceled waiter never poisons coalesced healthy waiters; `EnsureLoaded` deep-copies returned values outside `mu.RLock` via `[response.go:cloneValue]`, while `EnsureLoadedShared` and `PeekShared` return immutable shared references without cloning (`[response.go:ResponseCache.EnsureLoaded]`, `[response.go:ResponseCache.EnsureLoadedShared]`, `[response.go:ResponseCache.PeekShared]`).
+- Invalidation generation safety: `[response.go:ResponseCache.slowFetch]` snapshots `serverGen[server]` and `allGen` before fetching and skips inserting the fetched value if either generation was incremented by `InvalidateServer` or `InvalidateAll` while in flight (`[response.go:ResponseCache.InvalidateServer]`, `[response.go:ResponseCache.InvalidateAll]`).
+- Per-server isolation: `InvalidateServer` unlinks and deletes only the target server's partition (`byDigest` and `byRaw`) and forgets only its singleflight keys, leaving all other servers intact (`[response.go:ResponseCache.InvalidateServer]`).
+- Concurrency safety & $O(1)$ stats: `servers`, `serverGen`, `allGen`, `totalEntries`, and the intrusive LRU list are protected by `sync.RWMutex`; cache-line-padded `hits`, `misses`, `evictions`, and per-entry `accessed` use atomics (avoiding read-hit cache-line bouncing after the first hit); `Stats` reads occupancy in $O(1)$ (`[response.go:ResponseCache]`, `[response.go:cacheEntry]`, `[response.go:ResponseCache.Stats]`).
+
+## Side Effects
+- In-memory state mutations: inserts, expires, evicts, and clears entries in `servers` and the intrusive LRU list, increments generation counters (`serverGen`, `allGen`), updates atomic counters (`hits`, `misses`, `evictions`, `accessed`), reuses pooled JSON serialization buffers (`canonicalBufPool`), and calls `singleflight.Group.Do` / `DoChan` / `Forget` (`[response.go:ResponseCache.PeekShared]`, `[response.go:ResponseCache.EnsureLoaded]`, `[response.go:ResponseCache.EnsureLoadedShared]`, `[response.go:ResponseCache.slowFetch]`, `[response.go:ResponseCache.insertDigestLocked]`, `[response.go:ResponseCache.insertRawLocked]`, `[response.go:ResponseCache.InvalidateServer]`, `[response.go:ResponseCache.InvalidateAll]`).
+- Callback execution: invokes the caller-provided `fetcher(ctx)` on cache misses or `ttl <= 0`, and invokes the configured `now()` clock function during TTL checks and insertions (`[response.go:ResponseCache.PeekShared]`, `[response.go:ResponseCache.EnsureLoaded]`, `[response.go:ResponseCache.EnsureLoadedShared]`, `[response.go:ResponseCache.slowFetch]`).
+
+## Verification
+- Run: `go test -count=1 ./internal/cache`
+- Run: `go test -race -count=1 ./...`
