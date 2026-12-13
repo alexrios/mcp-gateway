@@ -7,7 +7,7 @@ Primary CLI entrypoint for the `mcpgw` Code-Mode MCP Gateway binary (`package ma
 - `[main.go:CLI]` — Root Kong command tree (`Serve`, `Connect`, `Init`, `Sync`, `Install`, `Doctor`, `Bench`, `Stats`) with global `--verbose`/`-v` and `--version` flags.
 - `[main.go:AppContext]` — Shared runtime context (`Ctx`, `Logger`) injected into every subcommand's `Run` method.
 - `[main.go:main]` — Process entrypoint configuring stderr-only `slog`, parsing CLI flags, trapping `SIGINT`/`SIGTERM`, and executing the selected subcommand.
-- `[cmd_serve.go:ServeCmd]` & `[cmd_serve.go:ServeCmd.Run]` — Runs the gateway over `stdio`, `uds`, or `http`, with optional `--watch` manifest hot-reload, `--read-only`, and `--bearer-token`.
+- `[cmd_serve.go:ServeCmd]` & `[cmd_serve.go:ServeCmd.Run]` — Initializes optional OpenTelemetry metrics (`metrics.Init`), runs the gateway over `stdio`, `uds`, or `http`, with optional `--watch` manifest hot-reload, `--read-only`, and `--bearer-token`, and flushes buffered OTel metrics on clean shutdown.
 - `[cmd_connect.go:ConnectCmd]` & `[cmd_connect.go:ConnectCmd.Run]` — Bridges `os.Stdin`/`os.Stdout` to the shared local UDS daemon via `daemon.ConnectStdio`, with optional auto-start, `--watch`, and `--read-only`.
 - `[cmd_init.go:InitCmd]` & `[cmd_init.go:InitCmd.Run]` — Scans local client configs (`claude`, `codex`, `cursor`, `project`), optionally probes live upstreams, and writes `gateway_manifest.yaml`.
 - `[cmd_sync.go:SyncCmd]` & `[cmd_sync.go:SyncCmd.Run]` — Non-destructively merges newly discovered servers into an existing manifest with `--dry-run` preview support.
@@ -19,7 +19,7 @@ Primary CLI entrypoint for the `mcpgw` Code-Mode MCP Gateway binary (`package ma
 ## Invariants
 - `[main.go:main]` — Configures the default `slog` logger on `os.Stderr` before argument parsing or command execution so diagnostic logs never pollute `os.Stdout` in stdio MCP mode; returns exit code 0 on `context.Canceled` and 1 on command errors.
 - `[main.go:loadManifestForCommand]` — Explicit `"mock"` loads `manifest.DefaultManifest()`; an empty path loads `~/.mcp_gateway/gateway_manifest.yaml` when present or falls back to the built-in mock manifest with a stderr warning.
-- `[cmd_serve.go:ServeCmd.Run]` — Effective read-only mode is `c.ReadOnly || m.Policy.ReadOnly`; `--watch` attaches `manifest.NewWatcher` only for file-backed manifests and calls `gw.ReloadManifest` followed by `mcpSrv.Refresh` on reload; transport is strictly `stdio`, `uds`, or `http`.
+- `[cmd_serve.go:ServeCmd.Run]` — Initializes OpenTelemetry via `metrics.Init` (logging a non-fatal warning to `stderr` and continuing with no-op metrics if initialization fails, and flushing with a 5s `context.WithoutCancel` timeout on exit); effective read-only mode is `c.ReadOnly || m.Policy.ReadOnly`; `--watch` attaches `manifest.NewWatcher` only for file-backed manifests and calls `gw.ReloadManifest` followed by `mcpSrv.Refresh` on reload; transport is strictly `stdio`, `uds`, or `http`.
 - `[cmd_connect.go:ConnectCmd.Run]` — Auto-starts the UDS daemon unless `--no-auto-start` is set, and routes to the companion `.ro.sock` when `--read-only` is set.
 - `[cmd_sync.go:SyncCmd.Run]` — Preserves orphaned servers during merge and leaves the manifest untouched when `--dry-run` is set or `diff.HasChanges()` is false.
 - `[cmd_install.go:InstallCmd.Run]` — Requires at least one target client and defaults `--binary` to `os.Executable()` (falling back to `"mcpgw"`).
@@ -28,7 +28,7 @@ Primary CLI entrypoint for the `mcpgw` Code-Mode MCP Gateway binary (`package ma
 
 ## Side Effects
 - `[main.go:main]` — Sets the process-global default `slog` logger, registers `SIGINT`/`SIGTERM` signal handlers, writes errors to `os.Stderr`, and calls `os.Exit`.
-- `[cmd_serve.go:ServeCmd.Run]` — Initializes `*sandbox.Gateway` (blobs, telemetry, upstream pool), optionally watches manifest file changes, and binds stdio, UDS, or HTTP listeners.
+- `[cmd_serve.go:ServeCmd.Run]` — Initializes process-global OpenTelemetry metrics (`metrics.Init`, starting/flushing OTLP/HTTP export when `OTEL_EXPORTER_OTLP_ENDPOINT` or `OTEL_EXPORTER_OTLP_METRICS_ENDPOINT` is set), initializes `*sandbox.Gateway` (blobs, telemetry, upstream pool), optionally watches manifest file changes, and binds stdio, UDS, or HTTP listeners.
 - `[cmd_connect.go:ConnectCmd.Run]` — Dials the local UDS daemon, may spawn a detached background `mcpgw serve --transport uds` process, and streams `os.Stdin`/`os.Stdout`.
 - `[cmd_init.go:InitCmd.Run]` & `[cmd_sync.go:SyncCmd.Run]` — Reads local client config files, optionally probes live upstream MCP servers, writes `gateway_manifest.yaml`, and prints summaries to `os.Stdout`.
 - `[cmd_install.go:InstallCmd.Run]` — Writes updated client config files and `.bak` backups on disk (unless `--dry-run`) and prints summaries to `os.Stdout`.

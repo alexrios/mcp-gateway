@@ -11,6 +11,9 @@ This directory holds canonical technical design specifications and empirical pro
 
 ## Index
 
+See [SITEMAP.md](./SITEMAP.md) for the canonical status/date/scope catalog and [docs/diagrams/](../diagrams/) for the editable Excalidraw architecture diagrams (`.excalidraw`, `.svg`, `.png`).
+
 | Document | Author | Primary Component |
 | :------- | :----- | :---------------- |
 | [Empirical Performance & Roofline Efficiency Proof](./performance-roofline-proof.md) | `perf-profiler` | [Core Gateway Packages](../../internal/README.md) (`blobs`, `cache`, `daemon`, `index`, `policy`, `sandbox`, `server`, `telemetry`, `upstream`) |
+| [Composing `mcpgw` + `mujo`: Dual-Plane Agent Isolation](./mujo-integration.md) | `docs-integrator` | [Core Gateway Packages](../../internal/README.md) (`daemon`, `server`, `policy`, `cache`, `telemetry`, `metrics`) & [CLI Entrypoint](../../cmd/mcpgw/README.md) |
