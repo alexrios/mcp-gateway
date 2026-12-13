@@ -10,6 +10,7 @@ import (
 
 	"github.com/alexrios/mcp-gateway/internal/daemon"
 	"github.com/alexrios/mcp-gateway/internal/manifest"
+	"github.com/alexrios/mcp-gateway/internal/metrics"
 	"github.com/alexrios/mcp-gateway/internal/sandbox"
 	"github.com/alexrios/mcp-gateway/internal/server"
 )
@@ -26,6 +27,26 @@ type ServeCmd struct {
 }
 
 func (c *ServeCmd) Run(app *AppContext) error {
+	baseCtx := app.Ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	shutdownMetrics, err := metrics.Init(baseCtx)
+	if err != nil {
+		app.Logger.Warn("OpenTelemetry metrics initialization failed; continuing with no-op metrics", "err", err)
+	} else {
+		if metrics.Enabled() {
+			app.Logger.Debug("OpenTelemetry metrics exporter initialized", "service", "mcpgw")
+		}
+		defer func() {
+			flushCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+			defer cancel()
+			if flushErr := shutdownMetrics(flushCtx); flushErr != nil {
+				app.Logger.Warn("OpenTelemetry metrics flush failed on shutdown", "err", flushErr)
+			}
+		}()
+	}
+
 	m, manifestPath, err := loadManifestForCommand(c.Manifest, app.Logger)
 	if err != nil {
 		return err

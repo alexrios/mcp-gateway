@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -357,4 +359,139 @@ func TestSubprocessAutoStartSharedDaemonConnect(t *testing.T) {
 	if out2.UpstreamRPCs != 0 || out2.CacheHits < 1 {
 		t.Fatalf("client 2 expected shared cache hit (rpcs=0, hits>=1), got rpcs=%d hits=%d", out2.UpstreamRPCs, out2.CacheHits)
 	}
+}
+
+func TestSubprocessServeOTelWiringAndStdioPurity(t *testing.T) {
+	binPath := buildTestBinary(t)
+
+	t.Run("exports metrics on clean shutdown", func(t *testing.T) {
+		var (
+			mu      sync.Mutex
+			exports int
+			payload []byte
+		)
+		collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			exports++
+			payload = append(payload, body...)
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer collector.Close()
+
+		tmpDir := t.TempDir()
+		manifestPath := writeTempMockManifest(t, tmpDir)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		cmd := exec.CommandContext(ctx, binPath, "serve", "--manifest", manifestPath, "--transport", "stdio")
+		cmd.Env = append(os.Environ(),
+			"OTEL_EXPORTER_OTLP_ENDPOINT=",
+			"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT="+collector.URL+"/v1/metrics",
+		)
+		stdinPipe, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatalf("StdinPipe: %v", err)
+		}
+		stdoutPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatalf("StdoutPipe: %v", err)
+		}
+		var stderrBuf bytes.Buffer
+		cmd.Stderr = &stderrBuf
+
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("cmd.Start: %v", err)
+		}
+		capturedStdout := &captureReadCloser{rc: stdoutPipe}
+
+		client := mcp.NewClient(&mcp.Implementation{Name: "otel-test-client", Version: "1.0.0"}, nil)
+		sess, err := client.Connect(ctx, &mcp.IOTransport{Reader: capturedStdout, Writer: stdinPipe}, nil)
+		if err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("MCP Connect failed: %v\nstderr:\n%s", err, stderrBuf.String())
+		}
+
+		res, err := sess.CallTool(ctx, &mcp.CallToolParams{
+			Name:      server.ToolSearchTools,
+			Arguments: map[string]any{"query": "github", "limit": 5},
+		})
+		if err != nil || res.IsError {
+			t.Fatalf("search_tools failed: err=%v isError=%v", err, res != nil && res.IsError)
+		}
+
+		_ = sess.Close()
+		_ = stdinPipe.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("mcpgw serve exited with error: %v\nstderr:\n%s", err, stderrBuf.String())
+		}
+
+		assertPureJSONRPCStdout(t, capturedStdout.Bytes(), 2)
+
+		mu.Lock()
+		gotExports := exports
+		gotPayload := payload
+		mu.Unlock()
+		if gotExports < 1 {
+			t.Fatalf("expected >= 1 OTLP export request on shutdown, got %d (stderr=%s)", gotExports, stderrBuf.String())
+		}
+		if !bytes.Contains(gotPayload, []byte("mcpgw")) {
+			t.Fatalf("expected OTLP payload to contain 'mcpgw'")
+		}
+	})
+
+	t.Run("bad OTel config is non-fatal and preserves stdio purity", func(t *testing.T) {
+		tmpDir := t.TempDir()
+		manifestPath := writeTempMockManifest(t, tmpDir)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		cmd := exec.CommandContext(ctx, binPath, "serve", "--manifest", manifestPath, "--transport", "stdio")
+		cmd.Env = append(os.Environ(),
+			"OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:1",
+			"OTEL_EXPORTER_OTLP_METRICS_ENDPOINT=",
+			"OTEL_RESOURCE_ATTRIBUTES=invalid-entry-without-equals",
+		)
+		stdinPipe, err := cmd.StdinPipe()
+		if err != nil {
+			t.Fatalf("StdinPipe: %v", err)
+		}
+		stdoutPipe, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatalf("StdoutPipe: %v", err)
+		}
+		var stderrBuf bytes.Buffer
+		cmd.Stderr = &stderrBuf
+
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("cmd.Start: %v", err)
+		}
+		capturedStdout := &captureReadCloser{rc: stdoutPipe}
+
+		client := mcp.NewClient(&mcp.Implementation{Name: "otel-bad-client", Version: "1.0.0"}, nil)
+		sess, err := client.Connect(ctx, &mcp.IOTransport{Reader: capturedStdout, Writer: stdinPipe}, nil)
+		if err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			t.Fatalf("MCP Connect with bad OTel config failed: %v\nstderr:\n%s", err, stderrBuf.String())
+		}
+
+		toolsRes, err := sess.ListTools(ctx, nil)
+		if err != nil || len(toolsRes.Tools) != 2 {
+			t.Fatalf("ListTools with bad OTel config failed: err=%v tools=%v", err, toolsRes)
+		}
+
+		_ = sess.Close()
+		_ = stdinPipe.Close()
+		if err := cmd.Wait(); err != nil {
+			t.Fatalf("mcpgw serve exited with error: %v\nstderr:\n%s", err, stderrBuf.String())
+		}
+
+		assertPureJSONRPCStdout(t, capturedStdout.Bytes(), 2)
+		if !strings.Contains(stderrBuf.String(), "OpenTelemetry metrics initialization failed") {
+			t.Fatalf("expected non-fatal OTel init warning on stderr, got:\n%s", stderrBuf.String())
+		}
+	})
 }

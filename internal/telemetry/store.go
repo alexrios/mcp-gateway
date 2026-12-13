@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/alexrios/mcp-gateway/internal/metrics"
 	segjson "github.com/segmentio/encoding/json"
 )
 
@@ -351,6 +352,9 @@ func (s *Store) Record(ctx context.Context, ev Event) error {
 		}
 		s.memMu.Unlock()
 		s.sendMu.RUnlock()
+		if metrics.Enabled() {
+			recordOTelMetrics(ctx, ev)
+		}
 		return nil
 	}
 
@@ -383,6 +387,10 @@ func (s *Store) Record(ctx context.Context, ev Event) error {
 		return ctx.Err()
 	}
 
+	if metrics.Enabled() {
+		recordOTelMetrics(ctx, ev)
+	}
+
 	if doneCh != nil {
 		select {
 		case err := <-doneCh:
@@ -392,6 +400,30 @@ func (s *Store) Record(ctx context.Context, ev Event) error {
 		}
 	}
 	return nil
+}
+
+func recordOTelMetrics(ctx context.Context, ev Event) {
+	var tokensSaved int64
+	if ev.ClassicSchemaTokens > ev.GatewaySchemaTokens {
+		tokensSaved = int64(ev.ClassicSchemaTokens - ev.GatewaySchemaTokens)
+	}
+	var elapsed time.Duration
+	if ev.WallMS > 0 {
+		elapsed = time.Duration(ev.WallMS * float64(time.Millisecond))
+	}
+	// Event records UpstreamRPCs (which includes non-cacheable mutations) rather than
+	// cache misses separately, so cacheMisses is passed as 0 here.
+	metrics.RecordRequest(
+		ctx,
+		ev.Tool,
+		ev.Error != "",
+		int64(ev.CacheHits),
+		0,
+		int64(ev.UpstreamRPCs),
+		int64(ev.BlobOffloads),
+		tokensSaved,
+		elapsed,
+	)
 }
 
 func (s *Store) writerLoop() {
