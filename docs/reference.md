@@ -1,13 +1,13 @@
-# mcpgw Reference Manual (`v5.0.0`)
+# mcpgw Reference Manual (`v0.1.0`)
 
-Complete technical reference for [`mcpgw`](../README.md) (`v5.0.0`; manifest schema `v5.0`). For the quick tour and getting-started guide, start with the root [README.md](../README.md).
+Complete technical reference for [`mcpgw`](../README.md) (`v0.1.0`; manifest schema `v1.0`). For the quick tour and getting-started guide, start with the root [README.md](../README.md).
 
 ## Contents
 
 - [MCP Tool Contract (`search_tools` and `execute`)](#mcp-tool-contract-search_tools-and-execute)
 - [CLI Reference and Daemon Operations](#cli-reference-and-daemon-operations)
 - [OpenTelemetry Metrics](#opentelemetry-metrics)
-- [Manifest and Policy Reference (`v5.0`)](#manifest-and-policy-reference-v50)
+- [Manifest and Policy Reference (`v1.0`)](#manifest-and-policy-reference-v10)
 - [Tradeoffs and Non-Goals](#tradeoffs-and-non-goals)
 - [Security, Trust Boundaries, and Known Limitations](#security-trust-boundaries-and-known-limitations)
 - [Global Invariants](#global-invariants)
@@ -90,7 +90,7 @@ By default, manifest-backed subcommands read and write `~/.mcp_gateway/gateway_m
 
 ### Subcommand Behavior Notes
 
-- **`init` and environment placeholders:** `--no-probe` skips connecting to upstreams during `init`. Manifest schema `v5.0` never stores a static tool list; upstream tools are always discovered lazily at runtime on the first `search_tools` or `execute` call. `mcpgw init` replaces every non-empty literal `env` value with `${KEY}` and secret-like HTTP headers with `${SERVER_HEADER}` or `Bearer ${SERVER_TOKEN}`. Because `mcpgw connect` auto-spawns the background daemon inheriting the launching client's environment, export required variables in the shell or GUI environment that launches your MCP client (or store them via `secret://opq/<key>`, or start `mcpgw serve --transport uds` manually from a shell where those variables are exported).
+- **`init` and environment placeholders:** `--no-probe` skips connecting to upstreams during `init`. Manifest schema `v1.0` never stores a static tool list; upstream tools are always discovered lazily at runtime on the first `search_tools` or `execute` call. `mcpgw init` replaces every non-empty literal `env` value with `${KEY}` and secret-like HTTP headers with `${SERVER_HEADER}` or `Bearer ${SERVER_TOKEN}`. Because `mcpgw connect` auto-spawns the background daemon inheriting the launching client's environment, export required variables in the shell or GUI environment that launches your MCP client (or store them via `secret://opq/<key>`, or start `mcpgw serve --transport uds` manually from a shell where those variables are exported).
 - **`doctor --self-test`:** Runs 5 in-memory JSON-RPC checks against the built-in mock manifest (`initialize`, `tools/list`, `search_tools`, `execute` parallel + cache hit, and `execute` mutation + per-server invalidation). Add `--live` to ping the live upstreams in your manifest. Unset `${VAR}` placeholders emit `[WARN]` without failing `doctor`'s exit code.
 - **`install` defaults and rollback:** `mcpgw install` defaults to `--client claude,codex,cursor`, `--mode alongside`, `--shared-daemon` (pass `--no-shared-daemon` for standalone `stdio` per client), and `--server-name personal-hybrid-gateway`. To roll back a config change, restore the timestamped backup printed by `install`:
 
@@ -135,12 +135,12 @@ See [internal/metrics/README.md](../internal/metrics/README.md) and [docs/design
 
 ---
 
-## Manifest and Policy Reference (`v5.0`)
+## Manifest and Policy Reference (`v1.0`)
 
 Server names under `upstream_servers` must match `^[A-Za-z_][A-Za-z0-9_]*$` so they are valid JavaScript identifiers under `mcp.<server>`.
 
 ```yaml
-version: "5.0"
+version: "1.0"
 gateway:
   name: mcpgw
   blobs_dir: ~/.mcp_gateway/blobs
@@ -250,7 +250,7 @@ policy:
 
 ## Historical Live 5-Server Benchmark and Methodology
 
-Current `mcpgw v5.0.0` exposes a strictly `O(1)` 2-tool surface of **1,525 B (~382 tokens)** in `mcpgw bench`'s `tools/list` payload and `EstimateTokenFootprint()` (`mcpgw doctor --self-test` measures **1,583 B / ~396 tokens** including serialized `tools/list` fields, at `bytes / 4`). See [docs/designs/performance-roofline-proof.md](./designs/performance-roofline-proof.md) for the reproducible 53-benchmark suite (`make bench`), 10-run Mann-Whitney U before/after statistics, `mcpgw bench` comparison, and `pprof` roofline cycle-budget proof across all 9 runtime packages.
+Current `mcpgw v0.1.0` exposes a strictly `O(1)` 2-tool surface of **1,525 B (~382 tokens)** in `mcpgw bench`'s `tools/list` payload and `EstimateTokenFootprint()` (`mcpgw doctor --self-test` measures **1,583 B / ~396 tokens** including serialized `tools/list` fields, at `bytes / 4`). See [docs/designs/performance-roofline-proof.md](./designs/performance-roofline-proof.md) for the reproducible 53-benchmark suite (`mise run bench`), 10-run Mann-Whitney U before/after statistics, `mcpgw bench` comparison, and `pprof` roofline cycle-budget proof across all 9 runtime packages.
 
 The historical live 5-server (81-tool) reference table below was collected locally against 3D modeling, video editing, CLI utility, and speech-to-text MCP servers prior to the tool-description compaction (when `tools/list` was 466 tokens):
 
@@ -283,13 +283,14 @@ mcpgw bench --manifest ~/.mcp_gateway/gateway_manifest.yaml --json ~/.mcp_gatewa
 
 - **Platform requirements:** Go 1.27+ (per [go.mod](../go.mod)) to build from source; POSIX OS (Linux or macOS) for UDS sockets, POSIX `flock` lockfiles, and detached background daemon sessions (`Setsid`).
 - **Installer options (`install.sh`):** [install.sh](../install.sh) supports `--dir=<path>` (`MCPGW_INSTALL_DIR`, default `~/.local/bin`), `--version=<vX.Y.Z|latest>` (`MCPGW_VERSION`), `--with-skill` (`MCPGW_SKILL_DIR`, default `~/.agents/skills/mcpgw`), and `GITHUB_TOKEN` for private or rate-limited downloads.
-- **Static build flags:** `make build`, `mise run build`, `make install`, and `mise run install` all build static stripped binaries with `CGO_ENABLED=0`, `-trimpath`, and `-ldflags="-s -w"` (`install` targets write into `GOBIN` / `GOPATH/bin`).
+- **Static build flags:** `mise run build` and `mise run install` both build static stripped binaries with `CGO_ENABLED=0`, `-trimpath`, and `-ldflags="-s -w"` (`mise run install` writes into `GOBIN` / `GOPATH/bin`).
 - **Verification commands:**
-  - Full unit tests: `go test -count=1 ./...` (or `make test`)
-  - Race-detector test suite: `go test -race -count=1 ./...` (or `make test-race`)
-  - Microbenchmark suite: `go test -run=^$ -bench=. -benchmem ./...` (or `make bench`)
-  - Static analysis: `go vet ./...` (or `make lint`)
-  - Static binary build: `make build`
+  - Full unit tests: `mise run test` (or `CGO_ENABLED=0 go test -count=1 ./...`)
+  - Race-detector test suite: `mise run test-race` (auto-detects `gcc` or falls back to `CC="zig cc" CGO_ENABLED=1 go test -race -count=1 ./...`)
+  - Microbenchmark suite: `mise run bench` (or `CGO_ENABLED=0 go test -run=^$ -bench=. -benchmem ./...`)
+  - Static analysis: `mise run vet` / `mise run lint` (or `go vet ./...`)
+  - Static binary build: `mise run build`
+  - Clean build artifacts: `mise run clean`
   - End-to-end mock self-test: `./bin/mcpgw doctor --manifest mock --self-test`
 
 ### Related Documentation

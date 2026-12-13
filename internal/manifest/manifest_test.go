@@ -145,11 +145,11 @@ func TestLoadWorkstationV35ManifestIfPresent(t *testing.T) {
 	}
 }
 
-func TestV50FeaturesAndSaveRoundTrip(t *testing.T) {
-	const v50YAML = `
-version: "5.0"
+func TestV10FeaturesAndSaveRoundTrip(t *testing.T) {
+	const v10YAML = `
+version: "1.0"
 gateway:
-  name: "mcpgw-v5"
+  name: "mcpgw-v1"
   blobs_dir: "~/.mcp_gateway/blobs"
   telemetry_path: "~/.mcp_gateway/telemetry.jsonl"
   daemon_socket: "~/.mcp_gateway/daemon.sock"
@@ -187,13 +187,13 @@ policy:
     - "ghp_[A-Za-z0-9]{36}"
 `
 
-	m, err := Parse([]byte(v50YAML))
+	m, err := Parse([]byte(v10YAML))
 	if err != nil {
-		t.Fatalf("Parse v5.0 failed: %v", err)
+		t.Fatalf("Parse v1.0 failed: %v", err)
 	}
 
-	if m.Version != "5.0" {
-		t.Fatalf("Version = %q, want 5.0", m.Version)
+	if m.Version != "1.0" {
+		t.Fatalf("Version = %q, want 1.0", m.Version)
 	}
 	if m.Gateway.SandboxTimeout.Duration() != 45*time.Second {
 		t.Errorf("SandboxTimeout = %v, want 45s", m.Gateway.SandboxTimeout.Duration())
@@ -252,8 +252,35 @@ policy:
 	if err != nil {
 		t.Fatalf("Load saved manifest failed: %v", err)
 	}
-	if reloaded.Gateway.Name != "mcpgw-v5" || reloaded.UpstreamServers["github"].Policy != "dry_run_only" {
+	if reloaded.Gateway.Name != "mcpgw-v1" || reloaded.UpstreamServers["github"].Policy != "dry_run_only" {
 		t.Errorf("reloaded manifest lost expected fields")
+	}
+}
+
+func TestVersionDefaultAndLegacyTolerance(t *testing.T) {
+	t.Parallel()
+
+	omitted, err := Parse([]byte(`
+upstream_servers:
+  gh: { transport: stdio, mode: mock }
+`))
+	if err != nil {
+		t.Fatalf("Parse omitted version failed: %v", err)
+	}
+	if CurrentVersion != "1.0" || omitted.Version != CurrentVersion {
+		t.Fatalf("omitted version = %q (CurrentVersion = %q), want 1.0", omitted.Version, CurrentVersion)
+	}
+
+	legacy, err := Parse([]byte(`
+version: "5.0"
+upstream_servers:
+  gh: { transport: stdio, mode: mock }
+`))
+	if err != nil {
+		t.Fatalf("Parse legacy 5.0 version failed: %v", err)
+	}
+	if legacy.Version != "5.0" {
+		t.Fatalf("legacy version = %q, want 5.0", legacy.Version)
 	}
 }
 
@@ -603,7 +630,7 @@ func TestMaxRestartsZeroMutatingToolsAndResourceCaps(t *testing.T) {
 	t.Parallel()
 
 	const rawYAML = `
-version: "5.0"
+version: "1.0"
 gateway:
   name: "caps-test"
   max_cache_entries: 2500

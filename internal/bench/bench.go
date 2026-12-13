@@ -24,7 +24,7 @@ import (
 
 const (
 	// DefaultGatewayVersion is embedded in benchmark reports when Options.GatewayVersion is empty.
-	DefaultGatewayVersion = "5.0.0"
+	DefaultGatewayVersion = "0.1.0"
 	// DefaultProbeTimeout is the default per-server timeout for live upstream probing and RPC calls.
 	DefaultProbeTimeout = 10 * time.Second
 	// DefaultWarmIterations is the default number of warm cache/session iterations measured.

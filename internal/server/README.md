@@ -5,7 +5,7 @@ MCP 2025-06-18 server binding layer that exposes a shared `*sandbox.Gateway` ove
 
 ## Interface
 - `[mcp.go:ServerName]` — Default MCP implementation name (`"mcpgw"`).
-- `[mcp.go:ServerVersion]` — Semantic version advertised during MCP `initialize` (`"5.0.0"`).
+- `[mcp.go:ServerVersion]` — Semantic version advertised during MCP `initialize` (`"0.1.0"`, overridable via `-ldflags -X`).
 - `[mcp.go:ToolSearchTools]` — MCP tool name constant (`"search_tools"`).
 - `[mcp.go:ToolExecute]` — MCP tool name constant (`"execute"`).
 - `[mcp.go:Option]` — Functional option type configuring `GatewayServer`.

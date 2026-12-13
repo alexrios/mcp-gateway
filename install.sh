@@ -20,7 +20,7 @@ the agent skill to ~/.agents/skills/mcpgw.
 
 Environment variables:
   MCPGW_INSTALL_DIR  Target directory for the mcpgw binary (default: ~/.local/bin)
-  MCPGW_VERSION      Release tag to install, e.g. v5.0.0 (default: latest)
+  MCPGW_VERSION      Release tag to install, e.g. v0.1.0 (default: latest)
   MCPGW_SKILL_DIR    Target directory for --with-skill (default: ~/.agents/skills/mcpgw)
   GITHUB_TOKEN       Optional GitHub token for private or rate-limited downloads
 EOF

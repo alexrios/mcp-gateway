@@ -221,6 +221,16 @@ func TestSubprocessDoctorBenchAndStats(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	// 0. mcpgw --version
+	verCmd := exec.CommandContext(ctx, binPath, "--version")
+	verOut, err := verCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("mcpgw --version failed: %v\n%s", err, string(verOut))
+	}
+	if got := strings.TrimSpace(string(verOut)); got != server.ServerVersion {
+		t.Fatalf("mcpgw --version = %q, want %q", got, server.ServerVersion)
+	}
+
 	// 1. mcpgw doctor --self-test
 	docCmd := exec.CommandContext(ctx, binPath, "doctor", "--self-test")
 	docOut, err := docCmd.CombinedOutput()
@@ -248,6 +258,9 @@ func TestSubprocessDoctorBenchAndStats(t *testing.T) {
 	var benchMap map[string]any
 	if err := json.Unmarshal(rawJSON, &benchMap); err != nil {
 		t.Fatalf("invalid bench JSON: %v", err)
+	}
+	if benchMap["gateway_version"] != server.ServerVersion {
+		t.Fatalf("bench gateway_version = %v, want %q", benchMap["gateway_version"], server.ServerVersion)
 	}
 
 	// 3. mcpgw stats --path <tmp> --since all --json

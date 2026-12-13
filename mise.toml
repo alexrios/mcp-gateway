@@ -1,23 +1,43 @@
+[tools]
+go = "latest"
+
 [tasks.build]
-description = "Build the mcpgw binary into ./bin/mcpgw"
+description = "Build static pure-Go mcpgw binary (CGO_ENABLED=0) into ./bin/mcpgw"
 run = 'mkdir -p bin && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o bin/mcpgw ./cmd/mcpgw'
 
 [tasks.test]
-description = "Run all unit tests"
-run = "go test -count=1 ./..."
+description = "Run all unit tests (pure-Go)"
+run = "CGO_ENABLED=0 go test -count=1 ./..."
 
 [tasks.test-race]
-description = "Run all tests with the Go race detector enabled"
-run = "go test -race -count=1 ./..."
+description = "Run tests with Go race detector (uses zig cc fallback when gcc is absent)"
+run = '''
+if command -v gcc >/dev/null 2>&1; then
+  CGO_ENABLED=1 go test -race -count=1 ./...
+elif command -v zig >/dev/null 2>&1; then
+  CC="zig cc" CGO_ENABLED=1 go test -race -count=1 ./...
+else
+  echo "ERROR: race detector requires gcc or zig cc" >&2
+  exit 1
+fi
+'''
 
 [tasks.bench]
-description = "Run Go benchmarks across all packages"
-run = "go test -run=^$ -bench=. -benchmem ./..."
+description = "Run Go microbenchmarks with allocation stats"
+run = "CGO_ENABLED=0 go test -run=^$ -bench=. -benchmem ./..."
+
+[tasks.vet]
+description = "Run go vet static analysis"
+run = "go vet ./..."
 
 [tasks.lint]
 description = "Run go vet static checks"
 run = "go vet ./..."
 
 [tasks.install]
-description = "Install mcpgw into GOBIN / GOPATH/bin"
+description = "Install static mcpgw binary into GOBIN / GOPATH/bin"
 run = 'CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" ./cmd/mcpgw'
+
+[tasks.clean]
+description = "Remove compiled binaries"
+run = "rm -rf bin/"

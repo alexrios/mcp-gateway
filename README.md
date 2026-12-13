@@ -8,7 +8,7 @@
 
 `mcpgw` is a standalone pure-Go (`CGO_ENABLED=0`) gateway that sits between MCP clients (Claude Code, Codex CLI, Cursor) and your upstream MCP servers.
 
-Classic MCP clients launch every configured server at startup and stuff every tool's JSON Schema into every prompt. As your toolset grows, you pay for tools you aren't even using—in startup latency, token cost, and cluttered context. `mcpgw` fixes that with four simple ideas:
+Classic MCP clients launch every configured server at startup and stuff every tool's JSON Schema into every prompt. As your toolset grows, you pay for tools you aren't even using, in startup latency, token cost, and cluttered context. `mcpgw` fixes that with four simple ideas:
 
 - **Discover on demand**: `search_tools` searches your configured servers by keyword and returns compact TypeScript stubs only when the agent needs them.
 - **Chain & filter in JS**: `execute` runs short JavaScript snippets in a fresh sandboxed VM, letting the agent call multiple tools and trim responses before anything hits the prompt.
@@ -34,7 +34,7 @@ brew install --cask alexrios/tap/mcpgw
 Or build from source (requires Go 1.27+):
 
 ```bash
-make build
+mise run build
 mkdir -p ~/.local/bin && install -m 0755 ./bin/mcpgw ~/.local/bin/mcpgw
 ```
 
@@ -54,7 +54,7 @@ mcpgw install --client claude --mode alongside
 mcpgw install --client claude,codex,cursor --mode replace
 ```
 
-`mcpgw init` replaces literal secrets with `${VAR}` placeholders so your manifest stays safe on disk—just make sure those variables are exported in the environment that launches your client. See the [Reference Manual](./docs/reference.md) for all CLI commands, manifest options, and policy rules.
+`mcpgw init` replaces literal secrets with `${VAR}` placeholders so your manifest stays safe on disk. Just make sure those variables are exported in the environment that launches your client. See the [Reference Manual](./docs/reference.md) for all CLI commands, manifest options, and policy rules.
 
 ## What the Agent Actually Sees
 
@@ -124,7 +124,7 @@ mcp-gateway/
 │   ├── cache/          # In-memory TTL response cache with per-server write invalidation
 │   ├── blobs/          # SHA-256 content-addressed blob store with bounded disk pruning
 │   ├── policy/         # Tool allow/deny/dry-run engine, secret redactor, and path guards
-│   ├── manifest/       # Strict v5.0 YAML manifest loader, saver, and hot-reload watcher
+│   ├── manifest/       # Strict v1.0 YAML manifest loader, saver, and hot-reload watcher
 │   ├── discover/       # Local MCP config scanner and atomic client installer
 │   ├── telemetry/      # Async rotated JSONL event log and CLI stats aggregation
 │   ├── metrics/        # Optional OpenTelemetry OTLP/HTTP metrics (zero-overhead no-op default)
@@ -136,14 +136,16 @@ mcp-gateway/
 ### Tasks
 
 ```bash
-make build       # static binary (CGO_ENABLED=0) -> bin/mcpgw
-make test        # run unit tests across all packages
-make test-race   # run tests with Go's race detector
-make bench       # run Go microbenchmarks across packages
-make lint        # run go vet ./...
+mise run build       # static binary (CGO_ENABLED=0) -> bin/mcpgw
+mise run test        # run unit tests across all packages
+mise run test-race   # run tests with Go's race detector (gcc or zig cc)
+mise run bench       # run Go microbenchmarks across packages
+mise run vet         # run go vet ./... (alias: mise run lint)
+mise run install     # install static binary into GOBIN / GOPATH/bin
+mise run clean       # remove compiled binaries in bin/
 ```
 
-All targets are also mirrored in [mise.toml](./mise.toml) (`mise run build`, `mise run test`, etc.).
+Tasks and toolchain versions are defined in [mise.toml](./mise.toml).
 
 ### Core Invariants
 
@@ -169,4 +171,4 @@ All targets are also mirrored in [mise.toml](./mise.toml) (`mise run build`, `mi
 
 Copyright 2026 Alex Rios.
 
-`mcpgw` is licensed under the [Apache License 2.0](LICENSE) — free for personal and commercial use, modification, and distribution, with attribution required via [NOTICE](NOTICE).
+`mcpgw` is licensed under the [Apache License 2.0](LICENSE): free for personal and commercial use, modification, and distribution, with attribution required via [NOTICE](NOTICE).

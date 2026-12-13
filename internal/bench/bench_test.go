@@ -25,6 +25,9 @@ func TestBenchHermeticCodeModeSuite(t *testing.T) {
 		t.Fatalf("bench.Run failed: %v", err)
 	}
 
+	if rep.GatewayVersion != bench.DefaultGatewayVersion || bench.DefaultGatewayVersion != "0.1.0" {
+		t.Fatalf("GatewayVersion = %q (default %q), want 0.1.0", rep.GatewayVersion, bench.DefaultGatewayVersion)
+	}
 	if rep.Schema.GatewayToolCount != 2 {
 		t.Fatalf("expected 2 gateway tools, got %d", rep.Schema.GatewayToolCount)
 	}

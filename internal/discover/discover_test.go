@@ -274,7 +274,7 @@ func TestProbeServersConcurrentInMemoryAndBuildManifest(t *testing.T) {
 		t.Fatalf("expected broken server error, got %+v", probed["broken"])
 	}
 
-	// Build manifest and assert it emits clean v5.0 upstream_servers and validates cleanly.
+	// Build manifest and assert it emits clean v1.0 upstream_servers and validates cleanly.
 	disc := &DiscoveryResult{
 		Servers: map[string]*DiscoveredServer{
 			"github": {Name: "github", Server: servers["github"]},

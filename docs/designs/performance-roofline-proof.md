@@ -23,7 +23,7 @@ Unpinned `GOMAXPROCS=8` runs migrate single-threaded Go benchmarks randomly betw
 
 ```bash
 # Quick repo-wide benchmark run (all 53 permanent benchmarks across 9 internal packages)
-make bench
+mise run bench
 
 # Statistically rigorous 10-run P-core-pinned run (matching this report)
 taskset -c 0-3 go test -run=^$ -bench=. -benchmem -benchtime=250ms -count=10 ./...

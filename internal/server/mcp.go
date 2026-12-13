@@ -26,8 +26,6 @@ import (
 const (
 	// ServerName is the default MCP implementation name advertised during initialize.
 	ServerName = "mcpgw"
-	// ServerVersion is the semantic version advertised during initialize.
-	ServerVersion = "5.0.0"
 
 	// ToolSearchTools is the BM25 tool/resource discovery tool exposed on the MCP surface.
 	ToolSearchTools = "search_tools"
@@ -36,6 +34,10 @@ const (
 
 	blobURITemplate = "blob://{+path}"
 )
+
+// ServerVersion is the semantic version advertised during initialize and --version.
+// Override at build time via -ldflags "-X github.com/alexrios/mcp-gateway/internal/server.ServerVersion=<ver>".
+var ServerVersion = "0.1.0"
 
 // Option customizes a GatewayServer constructed with New.
 type Option func(*GatewayServer)

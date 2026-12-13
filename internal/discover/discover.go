@@ -748,7 +748,7 @@ func listAllResources(ctx context.Context, session *mcp.ClientSession) ([]*mcp.R
 	return all, nil
 }
 
-// BuildManifest synthesizes a clean, zero-boilerplate v5.0 manifest containing
+// BuildManifest synthesizes a clean, zero-boilerplate v1.0 manifest containing
 // ONLY discovered upstream_servers (tools are discovered dynamically at runtime).
 func BuildManifest(discovered *DiscoveryResult, _ map[string]*ProbedServer) *manifest.Manifest {
 	m := &manifest.Manifest{

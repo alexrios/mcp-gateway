@@ -1,7 +1,7 @@
 # Discover (`internal/discover`)
 
 ## Overview
-`internal/discover` automates onboarding and synchronization between local MCP clients and `mcpgw`. It scans existing Claude Code, Codex CLI, Cursor, and project `.mcp.json` configurations while sanitizing raw secrets into `${KEY}` placeholders, concurrently probes live upstream MCP servers for tools and resources, synthesizes or non-destructively merges v5.0 manifests, and atomically installs `mcpgw` back into client configs with timestamped backups and round-trip verification.
+`internal/discover` automates onboarding and synchronization between local MCP clients and `mcpgw`. It scans existing Claude Code, Codex CLI, Cursor, and project `.mcp.json` configurations while sanitizing raw secrets into `${KEY}` placeholders, concurrently probes live upstream MCP servers for tools and resources, synthesizes or non-destructively merges v1.0 manifests, and atomically installs `mcpgw` back into client configs with timestamped backups and round-trip verification.
 
 ## Interface
 - `[discover.go:DefaultProbeTimeout]` (`10s`), `[discover.go:DefaultProbeConcurrency]` (`8`), `[discover.go:DefaultGatewayServerName]` (`"personal-hybrid-gateway"`) — Probing and installation defaults.
@@ -13,7 +13,7 @@
 - `[discover.go:DiffReport]` — Summary of added, kept, and orphaned servers from manifest merging (`[discover.go:DiffReport.HasChanges]`).
 - `[discover.go:DiscoverConfigs]` — Scans local client configs and returns normalized, secret-sanitized server definitions.
 - `[discover.go:ProbeServers]` / `[discover.go:ProbeServersWithOptions]` — Concurrently probes upstream MCP servers with bounded `errgroup` parallelism and per-server timeouts.
-- `[discover.go:BuildManifest]` — Synthesizes a v5.0 `*manifest.Manifest` from discovered servers.
+- `[discover.go:BuildManifest]` — Synthesizes a v1.0 `*manifest.Manifest` from discovered servers.
 - `[discover.go:MergeManifest]` — Non-destructively merges newly discovered servers into an existing manifest while preserving existing servers, gateway settings, and policies.
 - `[discover.go:SanitizeIdentifier]` — Converts arbitrary client server names into `manifest.ValidIdentifier`-compliant identifiers.
 - `[install.go:InstallModeAlongside]` (`"alongside"`), `[install.go:InstallModeReplace]` (`"replace"`) — Client installation modes.

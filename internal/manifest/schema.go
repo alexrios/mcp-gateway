@@ -11,7 +11,7 @@ import (
 
 const (
 	// CurrentVersion is the latest manifest schema version.
-	CurrentVersion = "5.0"
+	CurrentVersion = "1.0"
 
 	DefaultBlobsDir       = "~/.mcp_gateway/blobs"
 	DefaultTelemetryPath  = "~/.mcp_gateway/telemetry.jsonl"
@@ -64,8 +64,8 @@ func (d Duration) MarshalYAML() (any, error) {
 	return time.Duration(d).String(), nil
 }
 
-// CommandList supports both v3.5 YAML sequences (["npx", "-y", "pkg"]) and
-// v4.0/v5.0 scalar commands ("npx", paired with args: ["-y", "pkg"]).
+// CommandList supports both YAML sequences (["npx", "-y", "pkg"]) and
+// scalar commands ("npx", paired with args: ["-y", "pkg"]).
 type CommandList []string
 
 // UnmarshalYAML accepts either a single command string or a sequence of strings.
@@ -98,7 +98,7 @@ func (c CommandList) MarshalYAML() (any, error) {
 	return []string(c), nil
 }
 
-// Manifest is the top-level declarative Code-Mode gateway configuration (v5.0).
+// Manifest is the top-level declarative Code-Mode gateway configuration (v1.0).
 // Legacy v3.5/v4.0 SQL keys (virtual_tables, precompiled_views, dag_actions,
 // vfs_mount_dir, sqlite_db_path) are ignored cleanly during YAML unmarshaling.
 // Raw secret placeholders (${ENV_VAR}, secret://...) are kept intact and never mutated.
@@ -271,7 +271,7 @@ func (u *UpstreamServer) EffectiveMaxRestarts() int {
 	return DefaultMaxRestarts
 }
 
-// FullCommand returns the resolved binary path and argument slice combining v3.5 and v4.0/v5.0 styles.
+// FullCommand returns the resolved binary path and argument slice combining sequence and scalar/args styles.
 func (u *UpstreamServer) FullCommand() (string, []string) {
 	if len(u.Command) == 0 {
 		return "", nil

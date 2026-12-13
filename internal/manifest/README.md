@@ -1,10 +1,10 @@
 # Manifest (`internal/manifest`)
 
 ## Overview
-`internal/manifest` defines the declarative v5.0 YAML configuration schema (`Manifest`), strict parsing and validation, atomic persistence, built-in mock self-test defaults, and debounced hot-reload watching via `fsnotify`. It preserves raw secret placeholders (`${ENV_VAR}`, `secret://...`) untouched and remains backward-compatible with legacy v3.5/v4.0 SQL/VFS keys.
+`internal/manifest` defines the declarative v1.0 YAML configuration schema (`Manifest`), strict parsing and validation, atomic persistence, built-in mock self-test defaults, and debounced hot-reload watching via `fsnotify`. It preserves raw secret placeholders (`${ENV_VAR}`, `secret://...`) untouched and remains backward-compatible with legacy SQL/VFS keys.
 
 ## Interface
-- `[schema.go:CurrentVersion]` — Current manifest schema version (`"5.0"`), alongside default limit/path constants (`[schema.go:DefaultBlobsDir]`, `[schema.go:DefaultTelemetryPath]`, `[schema.go:DefaultDaemonSocket]`, `[schema.go:DefaultRPCTimeout]`, `[schema.go:DefaultSandboxTimeout]`, `[schema.go:DefaultMaxOutputBytes]`, `[schema.go:DefaultMaxBlobBytes]`, `[schema.go:DefaultCacheTTL]`, `[schema.go:DefaultIdleTimeout]`, `[schema.go:DefaultStartupTimeout]`, `[schema.go:DefaultMaxRestarts]`, `[schema.go:DefaultMaxCacheEntries]`, `[schema.go:DefaultMaxBlobDirBytes]`, `[schema.go:DefaultMaxTelemetryBytes]`).
+- `[schema.go:CurrentVersion]` — Current manifest schema version (`"1.0"`), alongside default limit/path constants (`[schema.go:DefaultBlobsDir]`, `[schema.go:DefaultTelemetryPath]`, `[schema.go:DefaultDaemonSocket]`, `[schema.go:DefaultRPCTimeout]`, `[schema.go:DefaultSandboxTimeout]`, `[schema.go:DefaultMaxOutputBytes]`, `[schema.go:DefaultMaxBlobBytes]`, `[schema.go:DefaultCacheTTL]`, `[schema.go:DefaultIdleTimeout]`, `[schema.go:DefaultStartupTimeout]`, `[schema.go:DefaultMaxRestarts]`, `[schema.go:DefaultMaxCacheEntries]`, `[schema.go:DefaultMaxBlobDirBytes]`, `[schema.go:DefaultMaxTelemetryBytes]`).
 - `[schema.go:Duration]` — YAML duration wrapper accepting Go duration strings or numeric seconds (`[schema.go:Duration.Duration]`, `[schema.go:Duration.UnmarshalYAML]`, `[schema.go:Duration.MarshalYAML]`).
 - `[schema.go:CommandList]` — YAML command wrapper accepting either a scalar string or a string sequence (`[schema.go:CommandList.UnmarshalYAML]`, `[schema.go:CommandList.MarshalYAML]`).
 - `[schema.go:Manifest]` — Top-level gateway configuration (`[load.go:Manifest.ApplyDefaults]`, `[load.go:Manifest.Validate]`).
