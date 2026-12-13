@@ -1,0 +1,71 @@
+# GoReleaser config for mcpgw.
+# Pure Go (CGO_ENABLED=0) cross-compiles darwin and linux static binaries.
+version: 2
+
+project_name: mcpgw
+
+before:
+  hooks:
+    - go mod download
+
+builds:
+  - id: mcpgw
+    binary: mcpgw
+    main: ./cmd/mcpgw
+    env:
+      - CGO_ENABLED=0
+    goos: [darwin, linux]
+    goarch: [amd64, arm64]
+    flags: [-trimpath]
+    ldflags:
+      - -s -w
+
+archives:
+  - id: default
+    ids: [mcpgw]
+    # Matches the alexrios/homebrew-tap and install.sh convention: mcpgw_<version>_<os>_<arch>.tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    formats: [tar.gz]
+    files:
+      - LICENSE
+      - NOTICE
+      - README.md
+      - skills/mcpgw/SKILL.md
+
+checksum:
+  name_template: checksums.txt
+
+snapshot:
+  version_template: "{{ incpatch .Version }}-snapshot"
+
+changelog:
+  use: github
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "^ci:"
+
+# Pushes a generated cask to alexrios/homebrew-tap, updating Casks/mcpgw.rb.
+# Requires HOMEBREW_TAP_GITHUB_TOKEN (a PAT with write access to alexrios/homebrew-tap).
+homebrew_casks:
+  - name: mcpgw
+    repository:
+      owner: alexrios
+      name: homebrew-tap
+      branch: main
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    directory: Casks
+    homepage: "https://github.com/alexrios/mcp-gateway"
+    description: "Code-Mode MCP gateway with O(1) BM25 tool discovery, sandboxed JS execution, and Context Firewall"
+    commit_author:
+      name: Alex Rios
+      email: alex.rios@pm.me
+    hooks:
+      post:
+        install: |
+          if OS.mac?
+            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/mcpgw"]
+          end
