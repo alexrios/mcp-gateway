@@ -1,0 +1,41 @@
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write # create the GitHub release and upload assets
+
+jobs:
+  goreleaser:
+    # Both darwin and linux builds are pure Go (CGO_ENABLED=0) and cross-compile
+    # cleanly from ubuntu-latest.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0 # full history + tags for the changelog
+
+      # Fail in seconds (not after a full release build) if the tap PAT is missing
+      # or empty, since the Homebrew cask push would 401 at the very end.
+      - name: Verify tap token is present
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        run: |
+          if [ -z "$TAP_TOKEN" ]; then
+            echo "::error::HOMEBREW_TAP_GITHUB_TOKEN secret is empty or unset. Set it with: gh secret set HOMEBREW_TAP_GITHUB_TOKEN --repo coreaiutils/mcp-gateway"
+            exit 1
+          fi
+
+      # Provisions the toolchain pinned in mise.toml ([tools] go + goreleaser),
+      # so releases use the same Go and GoReleaser as `mise run release` locally.
+      - uses: jdx/mise-action@v4
+        with:
+          cache: true
+
+      - run: mise run release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # PAT with write access to coreaiutils/homebrew-tap (cross-repo cask push).
+          HOMEBREW_TAP_GITHUB_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}

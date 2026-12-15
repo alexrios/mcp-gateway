@@ -1,5 +1,6 @@
 [tools]
 go = "latest"
+goreleaser = "2.16.0"
 
 [tasks.build]
 description = "Build static pure-Go mcpgw binary (CGO_ENABLED=0) into ./bin/mcpgw"
@@ -40,4 +41,16 @@ run = 'CGO_ENABLED=0 go install -trimpath -ldflags="-s -w" ./cmd/mcpgw'
 
 [tasks.clean]
 description = "Remove compiled binaries"
-run = "rm -rf bin/"
+run = "rm -rf bin/ dist/"
+
+[tasks."release:check"]
+description = "Validate .goreleaser.yaml"
+run = "goreleaser check"
+
+[tasks."release:snapshot"]
+description = "Build a local snapshot release (all targets, no publish) to verify the pipeline"
+run = "goreleaser release --snapshot --clean"
+
+[tasks.release]
+description = "Cut a release with GoReleaser (needs GITHUB_TOKEN + HOMEBREW_TAP_GITHUB_TOKEN)"
+run = "goreleaser release --clean"
