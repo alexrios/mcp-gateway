@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/alexrios/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
 )
 
 var benchErr error

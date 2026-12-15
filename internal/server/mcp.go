@@ -16,10 +16,10 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/alexrios/mcp-gateway/internal/blobs"
-	"github.com/alexrios/mcp-gateway/internal/manifest"
-	"github.com/alexrios/mcp-gateway/internal/sandbox"
-	"github.com/alexrios/mcp-gateway/internal/upstream"
+	"github.com/coreaiutils/mcp-gateway/internal/blobs"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/sandbox"
+	"github.com/coreaiutils/mcp-gateway/internal/upstream"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -36,7 +36,7 @@ const (
 )
 
 // ServerVersion is the semantic version advertised during initialize and --version.
-// Override at build time via -ldflags "-X github.com/alexrios/mcp-gateway/internal/server.ServerVersion=<ver>".
+// Override at build time via -ldflags "-X github.com/coreaiutils/mcp-gateway/internal/server.ServerVersion=<ver>".
 var ServerVersion = "0.1.0"
 
 // Option customizes a GatewayServer constructed with New.

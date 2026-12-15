@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"unicode"
 
-	"github.com/alexrios/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	segjson "github.com/segmentio/encoding/json"
 )

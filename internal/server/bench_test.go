@@ -6,8 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/alexrios/mcp-gateway/internal/manifest"
-	"github.com/alexrios/mcp-gateway/internal/sandbox"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/sandbox"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

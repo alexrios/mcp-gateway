@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/alexrios/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
 )
 
 var (

@@ -19,10 +19,10 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/alexrios/mcp-gateway/internal/cache"
-	"github.com/alexrios/mcp-gateway/internal/index"
-	"github.com/alexrios/mcp-gateway/internal/server"
-	"github.com/alexrios/mcp-gateway/internal/telemetry"
+	"github.com/coreaiutils/mcp-gateway/internal/cache"
+	"github.com/coreaiutils/mcp-gateway/internal/index"
+	"github.com/coreaiutils/mcp-gateway/internal/server"
+	"github.com/coreaiutils/mcp-gateway/internal/telemetry"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

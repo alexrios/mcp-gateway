@@ -12,7 +12,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/alexrios/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
 )
 
 func TestEngineEvaluateTool(t *testing.T) {

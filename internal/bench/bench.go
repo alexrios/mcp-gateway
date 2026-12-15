@@ -15,11 +15,11 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
-	"github.com/alexrios/mcp-gateway/internal/discover"
-	"github.com/alexrios/mcp-gateway/internal/index"
-	"github.com/alexrios/mcp-gateway/internal/manifest"
-	"github.com/alexrios/mcp-gateway/internal/sandbox"
-	"github.com/alexrios/mcp-gateway/internal/upstream"
+	"github.com/coreaiutils/mcp-gateway/internal/discover"
+	"github.com/coreaiutils/mcp-gateway/internal/index"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/sandbox"
+	"github.com/coreaiutils/mcp-gateway/internal/upstream"
 )
 
 const (

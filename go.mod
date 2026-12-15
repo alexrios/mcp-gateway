@@ -1,4 +1,4 @@
-module github.com/alexrios/mcp-gateway
+module github.com/coreaiutils/mcp-gateway
 
 go 1.27
 

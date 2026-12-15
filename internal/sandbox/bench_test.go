@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/alexrios/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 

@@ -22,7 +22,7 @@ Classic MCP clients launch every configured server at startup and stuff every to
 Install the prebuilt static binary (Linux or macOS) and bundled agent skill:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alexrios/mcp-gateway/main/install.sh | sh -s -- --with-skill
+curl -fsSL https://raw.githubusercontent.com/coreaiutils/mcp-gateway/main/install.sh | sh -s -- --with-skill
 ```
 
 Or via Homebrew (macOS and Linux):

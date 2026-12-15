@@ -15,7 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/alexrios/mcp-gateway/internal/metrics"
+	"github.com/coreaiutils/mcp-gateway/internal/metrics"
 	segjson "github.com/segmentio/encoding/json"
 )
 

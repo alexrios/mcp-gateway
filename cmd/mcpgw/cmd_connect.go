@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alexrios/mcp-gateway/internal/daemon"
+	"github.com/coreaiutils/mcp-gateway/internal/daemon"
 )
 
 // ConnectCmd bridges stdio to the shared local UDS daemon, auto-starting it on demand.

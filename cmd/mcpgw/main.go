@@ -12,9 +12,9 @@ import (
 	"syscall"
 
 	"github.com/alecthomas/kong"
-	"github.com/alexrios/mcp-gateway/internal/daemon"
-	"github.com/alexrios/mcp-gateway/internal/manifest"
-	"github.com/alexrios/mcp-gateway/internal/server"
+	"github.com/coreaiutils/mcp-gateway/internal/daemon"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/server"
 )
 
 const defaultManifestRelPath = "~/.mcp_gateway/gateway_manifest.yaml"

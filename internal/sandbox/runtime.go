@@ -13,8 +13,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/alexrios/mcp-gateway/internal/blobs"
-	"github.com/alexrios/mcp-gateway/internal/upstream"
+	"github.com/coreaiutils/mcp-gateway/internal/blobs"
+	"github.com/coreaiutils/mcp-gateway/internal/upstream"
 	"github.com/dop251/goja"
 	"github.com/dop251/goja/parser"
 	"github.com/modelcontextprotocol/go-sdk/mcp"

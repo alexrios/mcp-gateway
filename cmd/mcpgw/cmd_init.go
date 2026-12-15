@@ -7,9 +7,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alexrios/mcp-gateway/internal/daemon"
-	"github.com/alexrios/mcp-gateway/internal/discover"
-	"github.com/alexrios/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/daemon"
+	"github.com/coreaiutils/mcp-gateway/internal/discover"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
 )
 
 // InitCmd discovers MCP servers from local client configs, probes them, and writes a manifest.

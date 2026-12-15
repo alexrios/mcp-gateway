@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alexrios/mcp-gateway/internal/metrics"
-	"github.com/alexrios/mcp-gateway/internal/telemetry"
+	"github.com/coreaiutils/mcp-gateway/internal/metrics"
+	"github.com/coreaiutils/mcp-gateway/internal/telemetry"
 
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric/noop"

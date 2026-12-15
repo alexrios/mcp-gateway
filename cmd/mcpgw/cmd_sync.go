@@ -6,9 +6,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alexrios/mcp-gateway/internal/daemon"
-	"github.com/alexrios/mcp-gateway/internal/discover"
-	"github.com/alexrios/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/daemon"
+	"github.com/coreaiutils/mcp-gateway/internal/discover"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
 )
 
 // SyncCmd non-destructively merges newly discovered servers/tables/actions into an existing manifest.

@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 set -eu
 
-REPO="alexrios/mcp-gateway"
+REPO="coreaiutils/mcp-gateway"
 INSTALL_DIR="${MCPGW_INSTALL_DIR:-$HOME/.local/bin}"
 VERSION="${MCPGW_VERSION:-latest}"
 WITH_SKILL=0

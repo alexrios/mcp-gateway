@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/alexrios/mcp-gateway/internal/policy"
+	"github.com/coreaiutils/mcp-gateway/internal/policy"
 )
 
 func TestPutReadDeduplicationAndHits(t *testing.T) {

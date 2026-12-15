@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alexrios/mcp-gateway/internal/manifest"
-	"github.com/alexrios/mcp-gateway/internal/telemetry"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/telemetry"
 )
 
 // StatsCmd prints accumulated JSONL telemetry savings, cache hit counts, blob offloads, and latency percentiles.

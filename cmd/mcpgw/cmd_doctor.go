@@ -11,10 +11,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/alexrios/mcp-gateway/internal/daemon"
-	"github.com/alexrios/mcp-gateway/internal/manifest"
-	"github.com/alexrios/mcp-gateway/internal/sandbox"
-	"github.com/alexrios/mcp-gateway/internal/server"
+	"github.com/coreaiutils/mcp-gateway/internal/daemon"
+	"github.com/coreaiutils/mcp-gateway/internal/manifest"
+	"github.com/coreaiutils/mcp-gateway/internal/sandbox"
+	"github.com/coreaiutils/mcp-gateway/internal/server"
 )
 
 var envPlaceholderRE = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)

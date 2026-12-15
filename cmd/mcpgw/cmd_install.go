@@ -5,8 +5,8 @@ import (
 	"os"
 	"strings"
 
-	"github.com/alexrios/mcp-gateway/internal/daemon"
-	"github.com/alexrios/mcp-gateway/internal/discover"
+	"github.com/coreaiutils/mcp-gateway/internal/daemon"
+	"github.com/coreaiutils/mcp-gateway/internal/discover"
 )
 
 // InstallCmd atomically registers mcpgw into local MCP client configurations with .bak backups.
