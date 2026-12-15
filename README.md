@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/coreaiutils/mcp-gateway/main/instal
 Or via Homebrew (macOS and Linux):
 
 ```bash
-brew install --cask alexrios/tap/mcpgw
+brew install --cask coreaiutils/tap/mcpgw
 ```
 
 Or build from source (requires Go 1.27+):

@@ -23,7 +23,7 @@ builds:
 archives:
   - id: default
     ids: [mcpgw]
-    # Matches the alexrios/homebrew-tap and install.sh convention: mcpgw_<version>_<os>_<arch>.tar.gz
+    # Matches the coreaiutils/homebrew-tap and install.sh convention: mcpgw_<version>_<os>_<arch>.tar.gz
     name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
     formats: [tar.gz]
     files:
@@ -48,12 +48,12 @@ changelog:
       - "^chore:"
       - "^ci:"
 
-# Pushes a generated cask to alexrios/homebrew-tap, updating Casks/mcpgw.rb.
-# Requires HOMEBREW_TAP_GITHUB_TOKEN (a PAT with write access to alexrios/homebrew-tap).
+# Pushes a generated cask to coreaiutils/homebrew-tap, updating Casks/mcpgw.rb.
+# Requires HOMEBREW_TAP_GITHUB_TOKEN (a PAT with write access to coreaiutils/homebrew-tap).
 homebrew_casks:
   - name: mcpgw
     repository:
-      owner: alexrios
+      owner: coreaiutils
       name: homebrew-tap
       branch: main
       token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
