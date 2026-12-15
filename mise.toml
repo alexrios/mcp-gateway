@@ -52,5 +52,5 @@ description = "Build a local snapshot release (all targets, no publish) to verif
 run = "goreleaser release --snapshot --clean"
 
 [tasks.release]
-description = "Cut a release with GoReleaser (needs GITHUB_TOKEN + HOMEBREW_TAP_GITHUB_TOKEN)"
+description = "Publish the GitHub release using GITHUB_TOKEN"
 run = "goreleaser release --clean"
