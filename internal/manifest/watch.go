@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"time"
 
@@ -63,6 +65,15 @@ func NewWatcher(path string, onReload func(*Manifest), opts ...WatchOption) (*Wa
 	}
 	absPath = filepath.Clean(absPath)
 	dir := filepath.Dir(absPath)
+	if runtime.GOOS == "darwin" {
+		// kqueue can report a symlinked directory by its physical name.
+		// Resolve only the parent so the manifest can still be replaced.
+		dir, err = filepath.EvalSymlinks(dir)
+		if err != nil {
+			return nil, fmt.Errorf("resolve manifest directory: %w", err)
+		}
+		absPath = filepath.Join(dir, filepath.Base(absPath))
+	}
 
 	fsw, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -102,7 +113,11 @@ func (w *Watcher) Start(ctx context.Context) {
 	w.started = true
 	w.mu.Unlock()
 
-	go w.loop(runCtx)
+	var initial os.FileInfo
+	if runtime.GOOS == "darwin" {
+		initial, _ = os.Stat(w.absPath)
+	}
+	go w.loop(runCtx, initial)
 }
 
 // Close stops the watcher and waits for its background goroutine to exit.
@@ -127,31 +142,41 @@ func (w *Watcher) Close() error {
 	return err
 }
 
-func (w *Watcher) loop(ctx context.Context) {
+func (w *Watcher) loop(ctx context.Context, last os.FileInfo) {
 	defer close(w.done)
+
+	// Rapid atomic replacements can leave kqueue watching a retired inode.
+	// Check only metadata and route missed changes through the same debounce.
+	var reconcile <-chan time.Time
+	if runtime.GOOS == "darwin" {
+		ticker := time.NewTicker(max(100*time.Millisecond, 2*w.debounce))
+		defer ticker.Stop()
+		reconcile = ticker.C
+	}
 
 	var (
 		timer   *time.Timer
 		timerCh <-chan time.Time
 	)
-	stopTimer := func() {
+	defer func() {
 		if timer != nil {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
-			timer = nil
-			timerCh = nil
+			timer.Stop()
 		}
-	}
-	defer stopTimer()
+	}()
 
 	for {
 		select {
 		case <-ctx.Done():
 			return
+
+		case <-reconcile:
+			if timerCh != nil {
+				continue
+			}
+			current, err := os.Stat(w.absPath)
+			if err != nil || (last != nil && os.SameFile(last, current) && last.Size() == current.Size() && last.ModTime().Equal(current.ModTime())) {
+				continue
+			}
 
 		case event, ok := <-w.fsWatcher.Events:
 			if !ok {
@@ -163,30 +188,27 @@ func (w *Watcher) loop(ctx context.Context) {
 			if !event.Has(fsnotify.Write) && !event.Has(fsnotify.Create) && !event.Has(fsnotify.Rename) {
 				continue
 			}
-			if timer == nil {
-				timer = time.NewTimer(w.debounce)
-				timerCh = timer.C
-			} else {
-				if !timer.Stop() {
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-				timer.Reset(w.debounce)
-			}
-
 		case <-timerCh:
-			timer = nil
 			timerCh = nil
+			if reconcile != nil {
+				last, _ = os.Stat(w.absPath)
+			}
 			w.tryReload()
+			continue
 
 		case err, ok := <-w.fsWatcher.Errors:
 			if !ok {
 				return
 			}
 			w.logger.Warn("manifest watcher error", "path", w.absPath, "err", err)
+			continue
 		}
+		if timer == nil {
+			timer = time.NewTimer(w.debounce)
+		} else {
+			timer.Reset(w.debounce)
+		}
+		timerCh = timer.C
 	}
 }
 
