@@ -682,7 +682,7 @@ func (g *Gateway) SearchTools(ctx context.Context, req SearchToolsRequest) (*Sea
 						return fmt.Sprintf("server %q tools unavailable (cached offline): %s", name, reason), nil
 					}
 				}
-				if idxErr := g.ensureServerIndexed(callCtx, name); idxErr != nil {
+				if idxErr := g.EnsureServerIndexed(callCtx, name); idxErr != nil {
 					if ctx.Err() != nil {
 						return "", ctx.Err()
 					}
@@ -788,7 +788,8 @@ func (g *Gateway) SearchTools(ctx context.Context, req SearchToolsRequest) (*Sea
 	return res, nil
 }
 
-func (g *Gateway) ensureServerIndexed(ctx context.Context, server string) error {
+// EnsureServerIndexed discovers a server's tools through the shared lazy index.
+func (g *Gateway) EnsureServerIndexed(ctx context.Context, server string) error {
 	if g.allToolsIndexed.Load() {
 		if _, exists := g.snap.Load().servers[server]; exists {
 			return nil

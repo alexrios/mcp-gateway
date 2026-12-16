@@ -1789,7 +1789,7 @@ func (rt *execRuntime) resolveToolReadOnly(ctx context.Context, server, tool str
 	}
 	// Lazily fetch tools/list once for this server via singleflight.
 	rpcCtx, cancel := rt.rpcContext(ctx)
-	_ = rt.gw.ensureServerIndexed(rpcCtx, server)
+	_ = rt.gw.EnsureServerIndexed(rpcCtx, server)
 	cancel()
 	if entry, ok := rt.gw.index.GetTool(server, tool); ok {
 		return entry.ReadOnly

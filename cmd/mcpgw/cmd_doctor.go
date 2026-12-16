@@ -23,8 +23,8 @@ var envPlaceholderRE = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 type DoctorCmd struct {
 	Manifest string        `short:"m" help:"Path to gateway_manifest.yaml (optional when running --self-test)."`
 	SelfTest bool          `name:"self-test" help:"Run the full 5-step Code-Mode MCP JSON-RPC 2.0 end-to-end self-test."`
-	Live     bool          `help:"Ping all live upstream servers declared in the manifest."`
-	Timeout  time.Duration `default:"10s" help:"Timeout for each live upstream ping."`
+	Live     bool          `help:"Ping live upstreams and discover their tools."`
+	Timeout  time.Duration `default:"10s" help:"Per-server timeout for ping and tool discovery."`
 	JSON     bool          `help:"Emit machine-readable JSON output."`
 }
 
@@ -34,6 +34,7 @@ type doctorLiveCheck struct {
 	Mode       string  `json:"mode"`
 	OK         bool    `json:"ok"`
 	DurationMS float64 `json:"duration_ms"`
+	Tools      *int    `json:"tools,omitempty"`
 	Error      string  `json:"error,omitempty"`
 }
 
@@ -43,7 +44,7 @@ type doctorReport struct {
 	ManifestValid  bool                   `json:"manifest_valid"`
 	ManifestError  string                 `json:"manifest_error,omitempty"`
 	Servers        int                    `json:"servers"`
-	IndexedTools   int                    `json:"indexed_tools"`
+	IndexedTools   *int                   `json:"indexed_tools"`
 	ClassicTokens  int                    `json:"classic_schema_tokens,omitempty"`
 	GatewayTokens  int                    `json:"gateway_schema_tokens,omitempty"`
 	MissingEnvVars []string               `json:"missing_env_vars,omitempty"`
@@ -77,39 +78,7 @@ func (c *DoctorCmd) Run(app *AppContext) error {
 				report.ManifestValid = false
 				report.ManifestError = gwErr.Error()
 			} else {
-				report.IndexedTools = gw.Index().Stats().Tools
-				classic, gwTok := gw.EstimateTokenFootprint()
-				report.ClassicTokens = classic
-				report.GatewayTokens = gwTok
-
-				if c.Live {
-					names := make([]string, 0, len(m.UpstreamServers))
-					for name := range m.UpstreamServers {
-						names = append(names, name)
-					}
-					sort.Strings(names)
-					for _, name := range names {
-						srv := m.UpstreamServers[name]
-						if srv == nil || strings.EqualFold(srv.Mode, "mock") {
-							continue
-						}
-						pingCtx, cancel := context.WithTimeout(app.Ctx, c.Timeout)
-						rtt, pingErr := gw.Pool().Ping(pingCtx, name)
-						cancel()
-						chk := doctorLiveCheck{
-							Server:     name,
-							Transport:  srv.Transport,
-							Mode:       srv.Mode,
-							OK:         pingErr == nil,
-							DurationMS: float64(rtt.Microseconds()) / 1000.0,
-						}
-						if pingErr != nil {
-							chk.Error = pingErr.Error()
-							report.Healthy = false
-						}
-						report.LiveChecks = append(report.LiveChecks, chk)
-					}
-				}
+				c.checkTools(app.Ctx, gw, m, &report)
 				_ = gw.Close()
 			}
 		}
@@ -140,6 +109,50 @@ func (c *DoctorCmd) Run(app *AppContext) error {
 	return nil
 }
 
+// A fresh gateway only indexes mock servers. Keep the total unknown until
+// every live server has returned its catalog, including empty catalogs.
+func (c *DoctorCmd) checkTools(ctx context.Context, gw *sandbox.Gateway, m *manifest.Manifest, r *doctorReport) {
+	var names []string
+	for name, srv := range m.UpstreamServers {
+		if srv != nil && !strings.EqualFold(srv.Mode, "mock") {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	complete := true
+	for _, name := range names {
+		if !c.Live {
+			complete = false
+			break
+		}
+		srv := m.UpstreamServers[name]
+		checkCtx, cancel := context.WithTimeout(ctx, c.Timeout)
+		rtt, err := gw.Pool().Ping(checkCtx, name)
+		chk := doctorLiveCheck{Server: name, Transport: srv.Transport, Mode: srv.Mode, DurationMS: float64(rtt.Microseconds()) / 1000}
+		if err == nil {
+			if listErr := gw.EnsureServerIndexed(checkCtx, name); listErr != nil {
+				err = fmt.Errorf("tools/list: %w", listErr)
+			}
+		}
+		cancel()
+		if err != nil {
+			chk.Error = gw.RedactString(err.Error())
+			r.Healthy = false
+			complete = false
+		} else {
+			chk.OK = true
+			chk.Tools = new(len(gw.Index().ListServerTools(name)))
+		}
+		r.LiveChecks = append(r.LiveChecks, chk)
+	}
+	classic, gateway := gw.EstimateTokenFootprint()
+	r.GatewayTokens = gateway
+	if complete {
+		r.IndexedTools = new(gw.Index().Stats().Tools)
+		r.ClassicTokens = classic
+	}
+}
+
 func printDoctorReport(r doctorReport, _ *manifest.Manifest) {
 	fmt.Println("mcpgw doctor")
 	fmt.Println("============")
@@ -149,8 +162,13 @@ func printDoctorReport(r doctorReport, _ *manifest.Manifest) {
 			pathLabel = "(built-in mock manifest)"
 		}
 		if r.ManifestValid {
-			fmt.Printf("[PASS] Manifest: %s (%d servers, %d pre-indexed tools)\n",
-				pathLabel, r.Servers, r.IndexedTools)
+			catalog := "tool count unknown, run doctor --live"
+			if r.IndexedTools != nil {
+				catalog = fmt.Sprintf("%d indexed tools", *r.IndexedTools)
+			} else if len(r.LiveChecks) > 0 {
+				catalog = "tool discovery incomplete"
+			}
+			fmt.Printf("[PASS] Manifest: %s (%d servers, %s)\n", pathLabel, r.Servers, catalog)
 			if r.GatewayTokens > 0 {
 				if r.ClassicTokens > 0 {
 					savings := 0.0
@@ -191,7 +209,7 @@ func printDoctorReport(r doctorReport, _ *manifest.Manifest) {
 		fmt.Println("Live Upstream Health:")
 		for _, chk := range r.LiveChecks {
 			if chk.OK {
-				fmt.Printf("  [PASS] %-20s (%s) %.2fms\n", chk.Server, chk.Transport, chk.DurationMS)
+				fmt.Printf("  [PASS] %-20s (%s) %.2fms ping, %d tools\n", chk.Server, chk.Transport, chk.DurationMS, *chk.Tools)
 			} else {
 				fmt.Printf("  [FAIL] %-20s (%s) %.2fms: %s\n", chk.Server, chk.Transport, chk.DurationMS, chk.Error)
 			}

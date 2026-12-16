@@ -47,12 +47,21 @@ mcpgw init --from claude,codex --no-probe
 # 2. Validate your manifest and run the built-in self-test
 mcpgw doctor --self-test
 
+# Discover the upstream catalog with ping and tools/list
+mcpgw doctor --live --json
+
 # 3. Register mcpgw safely alongside your existing servers (saves a .bak backup)
 mcpgw install --client claude --mode alongside
 
 # 4. Once verified, optionally replace direct upstream entries across clients
 mcpgw install --client claude,codex,cursor --mode replace
 ```
+
+Plain `doctor` validates the manifest offline. Its JSON field `indexed_tools` is
+`null` when live discovery is pending or incomplete. Use `doctor --live` for a
+fresh total and per-server counts. Each server shares one timeout across ping
+and tool listing. A failed check returns a nonzero exit status. A count of
+zero means discovery completed with an empty catalog.
 
 `mcpgw init` replaces literal secrets with `${VAR}` placeholders so your manifest stays safe on disk. Just make sure those variables are exported in the environment that launches your client. See the [Reference Manual](./docs/reference.md) for all CLI commands, manifest options, and policy rules.
 
